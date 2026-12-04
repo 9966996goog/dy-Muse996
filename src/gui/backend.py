@@ -1,0 +1,111 @@
+"""GUI 后台：把原来的 TikTokDownloader / TikTok / Downloader 接给界面用。
+
+只组装、不改业务规则：
+- 初始化照原程序 run() 的顺序：进数据库 → check_config → check_settings(False)，
+  只是不进命令行菜单、不问免责声明。
+- 加载作品照原来的链路：check_sec_user_id → Info 取账号信息 →
+  deal_account_detail(api=True)。注意：api=True 时 _batch_process_detail
+  只做 Extractor 清洗就返回数据，不会下载；严禁改用不带 source/api 的
+  默认调用，那条路会连下载一起做。
+- 下载照报告的串行方案：GUI 层一条一条 Downloader.run([item], "batch")，
+  每条回来查 is_downloaded 判成败（见 logic.DownloadEngine）。
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from src.application import TikTokDownloader
+from src.application.main_terminal import TikTok
+
+
+class GuiError(Exception):
+    """给界面看的大白话错误。"""
+
+
+class GuiBackend:
+    def __init__(self, app: TikTokDownloader, tik: TikTok):
+        self.app = app
+        self.tik = tik
+        self.author_name = ""
+        self.author_uid = ""
+        self.sec_user_id = ""
+
+    # ---------- 初始化 ----------
+    @classmethod
+    async def create(cls) -> "GuiBackend":
+        app = TikTokDownloader()
+        await app.__aenter__()
+        app.check_config()
+        await app.check_settings(False)
+        return cls(app, TikTok(app.parameter, app.database))
+
+    async def close(self) -> None:
+        await self.app.__aexit__(None, None, None)
+
+    # ---------- 设置 ----------
+    def read_settings(self) -> dict:
+        return self.app.settings.read()
+
+    async def apply_settings(self, updates: dict) -> None:
+        """保存设置并让新设置马上生效（照原程序改设置的路子重建参数）。"""
+        data = self.app.settings.read()
+        data.update(updates)
+        self.app.settings.update(data)
+        await self.app.check_settings()
+        self.tik = TikTok(self.app.parameter, self.app.database)
+
+    # ---------- 加载作品 ----------
+    async def load_works(self, url: str) -> list[dict]:
+        url = (url or "").strip()
+        if not url:
+            raise GuiError("先把主播主页链接粘贴进来，再点加载作品。")
+        sec_user_id = await self.tik.check_sec_user_id(url)
+        if not sec_user_id:
+            raise GuiError("没认出这个主页链接，检查一下链接对不对。")
+        self.sec_user_id = sec_user_id
+        # 取账号信息（昵称/UID）给界面上方显示；拿不到也不挡着加载作品
+        info: Optional[dict] = None
+        try:
+            info = await self.tik.get_user_info_data(
+                False,
+                None,
+                None,
+                sec_user_id=sec_user_id,
+            )
+        except Exception:
+            info = None
+        works = await self.tik.deal_account_detail(
+            0,
+            sec_user_id=sec_user_id,
+            tab="post",
+            api=True,
+        )
+        if not works:
+            raise GuiError(
+                "没加载到作品。可能是这个主播没有作品，或者 Cookie 没登录好，"
+                "去设置里看看 Cookie。"
+            )
+        works = list(works)
+        first = works[0]
+        self.author_name = (
+            (info or {}).get("nickname") or first.get("nickname") or ""
+        )
+        self.author_uid = (info or {}).get("uid") or first.get("uid") or ""
+        return works
+
+    # ---------- 已下载判断 / 分流 ----------
+    async def has_id(self, work_id: str) -> bool:
+        return await self.app.recorder.has_id(work_id)
+
+    # ---------- 下载 ----------
+    async def download_one(self, work: dict) -> None:
+        await self.tik.download_detail_batch(
+            [work],
+            mode="post",
+            user_id=str(work.get("uid") or self.author_uid or ""),
+            user_name=str(work.get("nickname") or self.author_name or ""),
+        )
+
+    async def is_downloaded(self, work: dict) -> bool:
+        return await self.tik.downloader.is_downloaded(str(work.get("id") or ""))
