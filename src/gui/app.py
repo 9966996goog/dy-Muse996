@@ -1,11 +1,9 @@
 """dy 下载器 · 主版（软件界面）。
 
-布局照定好的 v3 预览：
-- 上面：主播主页链接输入框 + 粘贴 + 加载作品 + 设置
-- 作者信息一行
-- 未下载 / 已完成两个列表切换（带数量），下载全部 / 停止下载
-- 列表每页 20 个（最新到最旧），最底下分页
-- 右边状态：✓ 绿=下好了，× 红=失败，↓ 蓝=下载中，… 灰=排队
+样式照定好的 v3 预览图做：浅灰底 + 白色内容区、蓝色主按钮、
+作者信息浅灰蓝条、作品是带边框的卡片行、右边圆形状态图标
+（✓ 绿=下好了，× 红=失败，↓ 蓝=下载中，… 灰=排队）。
+所有输入框都带右键菜单（粘贴/复制/剪切/全选/清空），只用鼠标也能操作。
 
 原来的异步业务跑在一个后台事件循环线程里，界面只通过队列收消息，
 Tkinter 本身不碰网络、不碰数据库。
@@ -17,13 +15,12 @@ import asyncio
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 from src.gui.logic import (
     PAGE_SIZE,
     SETTING_FIELDS,
     STATUS_FAIL,
-    STATUS_ICON,
     STATUS_OK,
     STATUS_TEXT,
     DownloadEngine,
@@ -36,13 +33,276 @@ from src.gui.logic import (
 
 APP_TITLE = "dy下载器 · 主版"
 
+# ---------- 样式（照 v3 预览图） ----------
+FONT = "Microsoft YaHei UI"
+BG = "#EEF1F5"  # 窗口整体浅灰
+WHITE = "#FFFFFF"
+SOFT = "#F1F5F9"  # 作者条浅灰蓝
+LINE = "#D9DEE6"  # 边框浅灰
+TEXT = "#16181D"  # 主文字深色
+SUB = "#6B7280"  # 副文字灰
+BLUE = "#2563EB"
+BLUE_DARK = "#1D4ED8"
+BLUE_DISABLED = "#9DB9F2"
+THUMB = "#DCE6F5"  # 缩略块浅蓝
+GREEN = "#16A34A"
+RED = "#DC2626"
+GRAY = "#9CA3AF"
+
+TYPE_SYMBOL = {"视频": "▶", "图集": "▣", "实况": "◉"}
+
+# 设置页不露面的原始参数（保留原值，界面上不出现）：
+# 文件名格式、分隔符、日期格式，以及其余没列进大白话清单的数字/文本项
+_HIDDEN_SETTING_KEYS = {
+    "name_format",
+    "split",
+    "date_format",
+    "name_length",
+    "max_size",
+    "timeout",
+    "proxy",
+}
+# 设置页数字项（键 -> 界面上的大白话名字）
+_INT_SETTING_LABELS = {
+    "desc_length": "标题最多留多少字",
+    "album_threshold": "图集几张起单独建文件夹",
+    "max_retry": "下载失败重试几次",
+    "max_pages": "每次最多加载多少页（0=不限）",
+}
+# 设置页文本项（键 -> 界面上的大白话名字）
+_STR_SETTING_LABELS = {
+    "root": "下载到哪个目录（留空就是默认）",
+    "folder_name": "下载文件夹名字",
+}
+
+
+# ---------- 右键菜单（所有输入框通用） ----------
+def _selection_text(widget) -> str:
+    try:
+        if isinstance(widget, tk.Text):
+            return widget.get(tk.SEL_FIRST, tk.SEL_LAST)
+        return widget.get()[widget.index(tk.SEL_FIRST) : widget.index(tk.SEL_LAST)]
+    except tk.TclError:
+        return ""
+
+
+def _cm_paste(widget) -> None:
+    try:
+        text = widget.clipboard_get()
+    except tk.TclError:
+        return
+    if not text:
+        return
+    try:
+        if isinstance(widget, tk.Text):
+            widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+        else:
+            widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+    except tk.TclError:
+        pass
+    widget.insert(tk.INSERT, text)
+
+
+def _cm_copy(widget) -> None:
+    text = _selection_text(widget)
+    if not text:
+        text = widget.get("1.0", "end-1c") if isinstance(widget, tk.Text) else widget.get()
+    if text:
+        widget.clipboard_clear()
+        widget.clipboard_append(text)
+
+
+def _cm_cut(widget) -> None:
+    text = _selection_text(widget)
+    if not text:
+        return
+    widget.clipboard_clear()
+    widget.clipboard_append(text)
+    try:
+        widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+    except tk.TclError:
+        pass
+
+
+def _cm_select_all(widget) -> None:
+    if isinstance(widget, tk.Text):
+        widget.tag_add(tk.SEL, "1.0", "end-1c")
+        widget.mark_set(tk.INSERT, "end-1c")
+    else:
+        widget.select_range(0, tk.END)
+        widget.icursor(tk.END)
+    return "break"
+
+
+def _cm_clear(widget) -> None:
+    if isinstance(widget, tk.Text):
+        widget.delete("1.0", tk.END)
+    else:
+        widget.delete(0, tk.END)
+
+
+def bind_context_menu(widget):
+    """给输入框绑右键菜单：粘贴 / 复制 / 剪切 / 全选 / 清空。
+
+    右键点在哪个框上，菜单就作用在哪个框上。返回建好的 Menu。
+    """
+    menu = tk.Menu(
+        widget,
+        tearoff=0,
+        font=(FONT, 10),
+        bg=WHITE,
+        fg=TEXT,
+        activebackground=BLUE,
+        activeforeground=WHITE,
+        bd=1,
+    )
+    menu.add_command(label="粘贴", command=lambda: _cm_paste(widget))
+    menu.add_command(label="复制", command=lambda: _cm_copy(widget))
+    menu.add_command(label="剪切", command=lambda: _cm_cut(widget))
+    menu.add_separator()
+    menu.add_command(label="全选", command=lambda: _cm_select_all(widget))
+    menu.add_command(label="清空", command=lambda: _cm_clear(widget))
+
+    def _popup(event):
+        try:
+            widget.focus_set()
+        except tk.TclError:
+            pass
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    widget.bind("<Button-3>", _popup)
+    widget.bind("<Button-2>", _popup)
+    return menu
+
+
+# ---------- 小控件 ----------
+def _primary_button(parent, text, command, padx=20):
+    return tk.Button(
+        parent,
+        text=text,
+        command=command,
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        bg=BLUE,
+        fg=WHITE,
+        activebackground=BLUE_DARK,
+        activeforeground=WHITE,
+        disabledforeground="#DCE6F5",
+        font=(FONT, 10, "bold"),
+        padx=padx,
+        pady=7,
+        cursor="hand2",
+    )
+
+
+def _outline_button(parent, text, command, padx=16, bold=False):
+    return tk.Button(
+        parent,
+        text=text,
+        command=command,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=LINE,
+        highlightcolor=LINE,
+        bg=WHITE,
+        fg=TEXT,
+        activebackground=SOFT,
+        activeforeground=TEXT,
+        disabledforeground=GRAY,
+        font=(FONT, 10, "bold" if bold else "normal"),
+        padx=padx,
+        pady=7,
+        cursor="hand2",
+    )
+
+
+def _entry(parent, variable=None, width=None):
+    """白底、扁平、浅灰边框的输入框（外框 Frame 做出边框感），带右键菜单。"""
+    wrap = tk.Frame(parent, bg=WHITE, highlightbackground=LINE, highlightthickness=1, bd=0)
+    entry = tk.Entry(
+        wrap,
+        textvariable=variable,
+        width=width,
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        bg=WHITE,
+        fg=TEXT,
+        insertbackground=TEXT,
+        font=(FONT, 10),
+    )
+    entry.pack(fill="both", expand=True, padx=8, pady=6)
+    bind_context_menu(entry)
+    return wrap, entry
+
+
+class ToggleSwitch(tk.Frame):
+    """能点的开/关：开=绿底白字“开”，关=灰底白字“关”，点一下切换。"""
+
+    def __init__(self, parent, variable: tk.BooleanVar):
+        super().__init__(parent, bg=WHITE)
+        self.variable = variable
+        self.label = tk.Label(
+            self,
+            width=6,
+            font=(FONT, 10, "bold"),
+            fg=WHITE,
+            padx=8,
+            pady=4,
+            cursor="hand2",
+        )
+        self.label.pack(fill="both", expand=True)
+        self.label.bind("<Button-1>", self._toggle)
+        self.bind("<Button-1>", self._toggle)
+        variable.trace_add("write", lambda *_: self._redraw())
+        self._redraw()
+
+    def _redraw(self):
+        if self.variable.get():
+            self.label.configure(text="开", bg=GREEN)
+        else:
+            self.label.configure(text="关", bg=GRAY)
+
+    def _toggle(self, _event=None):
+        self.variable.set(not self.variable.get())
+        return "break"
+
+
+def _short(text: str, limit: int = 52) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _page_numbers(page: int, total: int) -> list:
+    """分页按钮要显示的页码（None 表示省略号 …），照预览图的样子。"""
+    if total <= 7:
+        return list(range(1, total + 1))
+    pages = {1, 2, total}
+    for num in (page - 1, page, page + 1):
+        if 1 <= num <= total:
+            pages.add(num)
+    if page <= 3:
+        pages.update({3, 4, 5})
+    result: list = []
+    last = 0
+    for num in sorted(pages):
+        if last and num - last > 1:
+            result.append(None)
+        result.append(num)
+        last = num
+    return result
+
 
 class GuiApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1060x720")
-        self.root.minsize(880, 560)
+        self.root.geometry("1280x820")
+        self.root.minsize(1100, 700)
+        self.root.configure(bg=BG)
 
         self.backend = None
         self.engine: DownloadEngine | None = None
@@ -52,13 +312,13 @@ class GuiApp:
         self.view = "todo"  # 当前看哪个列表：todo / done
         self.page = 1
         self.downloading = False
+        self.author_name = ""
+        self._anim_tick = 0
 
         # 后台事件循环线程 + 消息队列
         self.msg: queue.Queue = queue.Queue()
         self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self._loop_main, daemon=True
-        )
+        self.loop_thread = threading.Thread(target=self._loop_main, daemon=True)
         self.loop_thread.start()
         self._submit(self._init_backend())
 
@@ -85,96 +345,194 @@ class GuiApp:
 
     # ---------- 界面 ----------
     def _build_widgets(self):
-        top = ttk.Frame(self.root, padding=(10, 10, 10, 0))
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(fill="both", expand=True, padx=14, pady=12)
+        card = tk.Frame(outer, bg=WHITE, highlightbackground=LINE, highlightthickness=1, bd=0)
+        card.pack(fill="both", expand=True)
+        inner = tk.Frame(card, bg=WHITE)
+        inner.pack(fill="both", expand=True, padx=18, pady=14)
+
+        # --- 链接行 ---
+        top = tk.Frame(inner, bg=WHITE)
         top.pack(fill="x")
-        ttk.Label(top, text="主播主页链接").pack(side="left")
+        tk.Label(top, text="主播主页链接", font=(FONT, 11, "bold"), fg=TEXT, bg=WHITE).pack(side="left")
         self.url_var = tk.StringVar()
-        url_entry = ttk.Entry(top, textvariable=self.url_var)
-        url_entry.pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(top, text="粘贴", command=self._paste).pack(side="left")
-        self.load_button = ttk.Button(
-            top, text="加载作品", command=self._load
-        )
-        self.load_button.pack(side="left", padx=(6, 0))
-        ttk.Button(top, text="设置", command=self._open_settings).pack(
-            side="left", padx=(6, 0)
-        )
+        url_wrap, _entry_widget = _entry(top, variable=self.url_var)
+        url_wrap.pack(side="left", fill="x", expand=True, padx=10)
+        _outline_button(top, "粘贴", self._paste).pack(side="left")
+        self.load_button = _primary_button(top, "加载作品", self._load)
+        self.load_button.pack(side="left", padx=(10, 0))
+        _outline_button(top, "设置", self._open_settings).pack(side="left", padx=(10, 0))
 
-        author = ttk.Frame(self.root, padding=(10, 8, 10, 0))
-        author.pack(fill="x")
-        self.author_var = tk.StringVar(value="还没加载，先粘贴主页链接点“加载作品”")
-        ttk.Label(author, textvariable=self.author_var).pack(side="left")
+        # --- 作者信息条 ---
+        author = tk.Frame(inner, bg=SOFT, highlightbackground=LINE, highlightthickness=1, bd=0)
+        author.pack(fill="x", pady=(12, 0))
+        self.avatar = tk.Canvas(author, width=46, height=46, bg=SOFT, highlightthickness=0, bd=0)
+        self.avatar.pack(side="left", padx=(12, 10), pady=7)
+        self._draw_avatar("主")
+        who = tk.Frame(author, bg=SOFT)
+        who.pack(side="left", fill="x", expand=True)
+        self.author_name_label = tk.Label(
+            who, text="还没加载", font=(FONT, 12, "bold"), fg=TEXT, bg=SOFT, anchor="w"
+        )
+        self.author_name_label.pack(fill="x")
+        self.author_sub_label = tk.Label(
+            who,
+            text="先粘贴主播主页链接，点“加载作品”",
+            font=(FONT, 9),
+            fg=SUB,
+            bg=SOFT,
+            anchor="w",
+        )
+        self.author_sub_label.pack(fill="x")
+        folder_box = tk.Frame(author, bg=WHITE, highlightbackground=LINE, highlightthickness=1, bd=0)
+        folder_box.pack(side="right", padx=12)
+        self.folder_label = tk.Label(
+            folder_box, text="下载文件夹：默认", font=(FONT, 9), fg=SUB, bg=WHITE
+        )
+        self.folder_label.pack(padx=8, pady=4)
 
-        bar = ttk.Frame(self.root, padding=(10, 8, 10, 0))
-        bar.pack(fill="x")
-        self.todo_button = ttk.Button(
-            bar, text="未下载 (0)", command=lambda: self._switch_view("todo")
+        # --- 列表切换 + 下载按钮 ---
+        bar = tk.Frame(inner, bg=WHITE)
+        bar.pack(fill="x", pady=(12, 0))
+        self.todo_button = tk.Button(
+            bar,
+            text="未下载 (0)",
+            command=lambda: self._switch_view("todo"),
+            relief="flat",
+            bd=0,
+            font=(FONT, 10, "bold"),
+            padx=22,
+            pady=7,
+            cursor="hand2",
         )
         self.todo_button.pack(side="left")
-        self.done_button = ttk.Button(
-            bar, text="已完成 (0)", command=lambda: self._switch_view("done")
+        self.done_button = tk.Button(
+            bar,
+            text="已完成 (0)",
+            command=lambda: self._switch_view("done"),
+            relief="flat",
+            bd=0,
+            font=(FONT, 10),
+            padx=22,
+            pady=7,
+            cursor="hand2",
         )
-        self.done_button.pack(side="left", padx=(8, 0))
-        self.stop_button = ttk.Button(
-            bar, text="停止下载", command=self._stop, state="disabled"
-        )
-        self.stop_button.pack(side="right")
-        self.download_button = ttk.Button(
-            bar, text="下载全部作品", command=self._download_all
-        )
-        self.download_button.pack(side="right", padx=(0, 8))
+        self.done_button.pack(side="left", padx=(10, 0))
+        self.download_button = _primary_button(bar, "下载全部作品", self._download_all, padx=30)
+        self.download_button.pack(side="right")
+        self.stop_button = _outline_button(bar, "停止下载", self._stop)
+        self.stop_button.pack(side="right", padx=(0, 10))
+        self.stop_button.configure(state="disabled")
+        self._style_tabs()
 
-        list_frame = ttk.Frame(self.root, padding=(10, 8, 10, 0))
-        list_frame.pack(fill="both", expand=True)
-        columns = ("status", "type", "title", "date", "extra", "state")
-        self.tree = ttk.Treeview(
-            list_frame, columns=columns, show="headings", height=20
+        # --- 作品列表（卡片行，可滚动） ---
+        list_wrap = tk.Frame(inner, bg=WHITE)
+        list_wrap.pack(fill="both", expand=True, pady=(10, 0))
+        self.list_canvas = tk.Canvas(list_wrap, bg=WHITE, highlightthickness=0, bd=0)
+        list_scroll = tk.Scrollbar(list_wrap, orient="vertical", command=self.list_canvas.yview)
+        self.rows_frame = tk.Frame(self.list_canvas, bg=WHITE)
+        self._rows_window = self.list_canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
+        self.rows_frame.bind(
+            "<Configure>",
+            lambda e: self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all")),
         )
-        for key, text, width, stretch in (
-            ("status", "", 36, False),
-            ("type", "类型", 60, False),
-            ("title", "标题", 460, True),
-            ("date", "日期", 150, False),
-            ("extra", "时长/张数", 90, False),
-            ("state", "状态", 170, False),
-        ):
-            self.tree.heading(key, text=text)
-            self.tree.column(
-                key, width=width, anchor="w", stretch=stretch
-            )
-        self.tree.tag_configure("ok", foreground="#16A34A")
-        self.tree.tag_configure("fail", foreground="#DC2626")
-        self.tree.tag_configure("downloading", foreground="#2563EB")
-        self.tree.tag_configure("wait", foreground="#6B7280")
-        scroll = ttk.Scrollbar(
-            list_frame, orient="vertical", command=self.tree.yview
+        self.list_canvas.bind(
+            "<Configure>",
+            lambda e: self.list_canvas.itemconfigure(self._rows_window, width=e.width),
         )
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        self.list_canvas.configure(yscrollcommand=list_scroll.set)
+        self.list_canvas.pack(side="left", fill="both", expand=True)
+        list_scroll.pack(side="right", fill="y")
+        self.list_canvas.bind("<Enter>", lambda e: self.list_canvas.bind_all("<MouseWheel>", self._on_wheel))
+        self.list_canvas.bind("<Leave>", lambda e: self.list_canvas.unbind_all("<MouseWheel>"))
 
-        pager = ttk.Frame(self.root, padding=(10, 8, 10, 0))
-        pager.pack(fill="x")
-        ttk.Label(pager, text=f"每页 {PAGE_SIZE} 个 · 从最新到最旧").pack(
-            side="left"
-        )
-        self.next_button = ttk.Button(
-            pager, text="下一页 ›", command=lambda: self._turn_page(1)
-        )
-        self.next_button.pack(side="right")
+        # --- 底部分页 ---
+        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=(10, 0))
+        pager = tk.Frame(inner, bg=WHITE)
+        pager.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            pager, text=f"每页 {PAGE_SIZE} 个 · 从最新到最旧", font=(FONT, 9), fg=SUB, bg=WHITE
+        ).pack(side="left")
         self.page_var = tk.StringVar(value="第 1 页 / 共 1 页")
-        ttk.Label(pager, textvariable=self.page_var).pack(
-            side="right", padx=10
-        )
-        self.prev_button = ttk.Button(
-            pager, text="‹ 上一页", command=lambda: self._turn_page(-1)
-        )
-        self.prev_button.pack(side="right")
+        tk.Label(pager, textvariable=self.page_var, font=(FONT, 9), fg=SUB, bg=WHITE).pack(side="right")
+        self.pager_mid = tk.Frame(pager, bg=WHITE)
+        self.pager_mid.pack(side="left", fill="x", expand=True)
 
+        # --- 最下面状态行 ---
         self.status_var = tk.StringVar(value="正在打开…")
-        ttk.Label(
-            self.root, textvariable=self.status_var, padding=(10, 6, 10, 10)
-        ).pack(fill="x")
+        tk.Label(inner, textvariable=self.status_var, font=(FONT, 9), fg=SUB, bg=WHITE, anchor="w").pack(
+            fill="x", pady=(6, 0)
+        )
+
+    def _on_wheel(self, event):
+        try:
+            self.list_canvas.yview_scroll(int(-event.delta / 120), "units")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _draw_avatar(self, first_char: str):
+        self.avatar.delete("all")
+        self.avatar.create_oval(3, 3, 43, 43, fill=BLUE, outline=BLUE)
+        self.avatar.create_text(
+            23, 24, text=first_char or "主", fill=WHITE, font=(FONT, 13, "bold")
+        )
+
+    def _style_tabs(self):
+        for button, active in (
+            (self.todo_button, self.view == "todo"),
+            (self.done_button, self.view == "done"),
+        ):
+            if active:
+                button.configure(
+                    bg=BLUE,
+                    fg=WHITE,
+                    activebackground=BLUE_DARK,
+                    activeforeground=WHITE,
+                    highlightthickness=0,
+                    font=(FONT, 10, "bold"),
+                )
+            else:
+                button.configure(
+                    bg=WHITE,
+                    fg=TEXT,
+                    activebackground=SOFT,
+                    activeforeground=TEXT,
+                    highlightthickness=1,
+                    highlightbackground=LINE,
+                    highlightcolor=LINE,
+                    font=(FONT, 10),
+                )
+
+    def _folder_text(self) -> str:
+        root = ""
+        folder = ""
+        if self.backend is not None:
+            try:
+                settings = self.backend.read_settings()
+                root = str(settings.get("root") or "")
+                folder = str(settings.get("folder_name") or "")
+            except Exception:
+                pass
+        if root and folder:
+            return f"下载文件夹：{root}\\{folder}"
+        if root:
+            return f"下载文件夹：{root}"
+        if folder:
+            return f"下载文件夹：默认目录\\{folder}"
+        return "下载文件夹：默认"
+
+    def _update_author(self, name: str, uid: str, total: int):
+        self.author_name = name or ""
+        self.author_name_label.configure(text=name or "（没拿到昵称）")
+        sub = f"作品共 {total} 个"
+        if uid:
+            sub = f"抖音号：{uid}    " + sub
+        sub += f"    未下载 {len(self.todo)} 个 · 已完成 {len(self.done)} 个"
+        self.author_sub_label.configure(text=sub)
+        self._draw_avatar((name or "主")[:1])
+        self.folder_label.configure(text=_short(self._folder_text(), 44))
 
     # ---------- 列表显示 ----------
     def _current_list(self) -> list[dict]:
@@ -183,51 +541,164 @@ class GuiApp:
     def _refresh_counts(self):
         self.todo_button.configure(text=f"未下载 ({len(self.todo)})")
         self.done_button.configure(text=f"已完成 ({len(self.done)})")
+        self._style_tabs()
 
     def _refresh_list(self):
         self._refresh_counts()
-        works, self.page, total_pages = paginate(
-            self._current_list(), self.page
-        )
+        works, self.page, total_pages = paginate(self._current_list(), self.page)
         self.page_var.set(f"第 {self.page} 页 / 共 {total_pages} 页")
-        self.prev_button.configure(
-            state="normal" if self.page > 1 else "disabled"
-        )
-        self.next_button.configure(
-            state="normal" if self.page < total_pages else "disabled"
-        )
-        self.tree.delete(*self.tree.get_children())
+        self._refresh_pager(total_pages)
+        for child in self.rows_frame.winfo_children():
+            child.destroy()
+        self.list_canvas.yview_moveto(0)
+        if not works:
+            empty_text = (
+                "这边还没有作品。\n粘贴主播主页链接，点“加载作品”，没下过的作品会出现在这里。"
+                if self.view == "todo"
+                else "还没有下好的作品。\n下完一个，就会自动挪到这边。"
+            )
+            tk.Label(
+                self.rows_frame,
+                text=empty_text,
+                font=(FONT, 11),
+                fg=SUB,
+                bg=WHITE,
+                justify="center",
+            ).pack(pady=110)
+            return
         for work in works:
             work_id = str(work.get("id") or "")
-            status = (
-                STATUS_OK
-                if self.view == "done"
-                else self.status.get(work_id, "wait")
+            status = STATUS_OK if self.view == "done" else self.status.get(work_id, "wait")
+            self._make_row(work, status)
+
+    def _refresh_pager(self, total_pages: int):
+        for child in self.pager_mid.winfo_children():
+            child.destroy()
+        center = tk.Frame(self.pager_mid, bg=WHITE)
+        center.pack()
+        prev_btn = _outline_button(center, "‹ 上一页", lambda: self._turn_page(-1), padx=10)
+        prev_btn.pack(side="left")
+        if self.page <= 1:
+            prev_btn.configure(state="disabled")
+        for num in _page_numbers(self.page, total_pages):
+            if num is None:
+                tk.Label(center, text="…", font=(FONT, 10), fg=SUB, bg=WHITE).pack(
+                    side="left", padx=4
+                )
+            elif num == self.page:
+                btn = _primary_button(center, str(num), lambda: None, padx=8)
+                btn.pack(side="left", padx=(6, 0))
+            else:
+                btn = _outline_button(center, str(num), lambda n=num: self._goto_page(n), padx=8)
+                btn.pack(side="left", padx=(6, 0))
+        next_btn = _outline_button(center, "下一页 ›", lambda: self._turn_page(1), padx=10)
+        next_btn.pack(side="left", padx=(6, 0))
+        if self.page >= total_pages:
+            next_btn.configure(state="disabled")
+
+    def _goto_page(self, page: int):
+        self.page = page
+        self._refresh_list()
+
+    def _make_row(self, work: dict, status: str):
+        row = tk.Frame(
+            self.rows_frame, bg=WHITE, highlightbackground=LINE, highlightthickness=1, bd=0
+        )
+        row.pack(fill="x", pady=(0, 4))
+
+        type_ = str(work.get("type") or "")
+        thumb = tk.Frame(row, bg=THUMB, width=84, height=40)
+        thumb.pack(side="left", padx=(10, 12), pady=7)
+        thumb.pack_propagate(False)
+        tk.Label(
+            thumb,
+            text=TYPE_SYMBOL.get(type_, "▶"),
+            font=(FONT, 12, "bold"),
+            fg=BLUE,
+            bg=THUMB,
+        ).pack(expand=True)
+
+        middle = tk.Frame(row, bg=WHITE)
+        middle.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            middle,
+            text=_short(work.get("desc") or "（无标题）"),
+            font=(FONT, 11),
+            fg=TEXT,
+            bg=WHITE,
+            anchor="w",
+        ).pack(fill="x")
+        sub = str(work.get("create_time") or "")
+        extra = extra_text(work)
+        if type_:
+            sub += f"    {type_}"
+        if extra:
+            sub += f"    {extra}"
+        tk.Label(middle, text=sub, font=(FONT, 9), fg=SUB, bg=WHITE, anchor="w").pack(fill="x")
+
+        right = tk.Frame(row, bg=WHITE)
+        right.pack(side="right", padx=(8, 12))
+        self._make_status(right, status)
+
+    def _make_status(self, parent, status: str):
+        if status == STATUS_OK:
+            tk.Label(parent, text="已下载", font=(FONT, 9), fg=SUB, bg=WHITE).pack(
+                side="left", padx=(0, 10)
             )
-            self.tree.insert(
-                "",
-                "end",
-                iid=work_id or None,
-                values=(
-                    STATUS_ICON.get(status, "…"),
-                    work.get("type") or "",
-                    work.get("desc") or "",
-                    work.get("create_time") or "",
-                    extra_text(work),
-                    STATUS_TEXT.get(status, ""),
-                ),
-                tags=(self._tag_of(status),),
+            self._status_circle(parent, "ok")
+        elif status == "retrying":
+            tk.Label(
+                parent, text="下载失败，正在重新下载…", font=(FONT, 10), fg=RED, bg=WHITE
+            ).pack(side="left", padx=(0, 10))
+            self._status_circle(parent, "fail")
+        elif status == STATUS_FAIL:
+            tk.Label(parent, text="下载失败", font=(FONT, 10), fg=RED, bg=WHITE).pack(
+                side="left", padx=(0, 10)
             )
+            self._status_circle(parent, "fail")
+        elif status == "downloading":
+            bar_wrap = tk.Frame(parent, bg=WHITE)
+            bar_wrap.pack(side="left", padx=(0, 10))
+            track = tk.Frame(bar_wrap, bg="#E5E7EB", width=200, height=14)
+            track.pack(side="left")
+            track.pack_propagate(False)
+            fraction = (0.3, 0.55, 0.8)[self._anim_tick % 3]
+            tk.Frame(track, bg=BLUE, width=int(200 * fraction), height=14).pack(side="left")
+            tk.Label(bar_wrap, text="下载中", font=(FONT, 9), fg=SUB, bg=WHITE).pack(
+                side="left", padx=(8, 0)
+            )
+            self._status_circle(parent, "downloading")
+        elif status == "stopped":
+            tk.Label(parent, text="已停止", font=(FONT, 9), fg=SUB, bg=WHITE).pack(
+                side="left", padx=(0, 10)
+            )
+            self._status_circle(parent, "stopped")
+        else:  # wait
+            tk.Label(parent, text="排队等待", font=(FONT, 9), fg=SUB, bg=WHITE).pack(
+                side="left", padx=(0, 10)
+            )
+            self._status_circle(parent, "wait")
 
     @staticmethod
-    def _tag_of(status: str) -> str:
-        if status == STATUS_OK:
-            return "ok"
-        if status == STATUS_FAIL or status == "retrying":
-            return "fail"
-        if status == "downloading":
-            return "downloading"
-        return "wait"
+    def _status_circle(parent, kind: str):
+        canvas = tk.Canvas(parent, width=38, height=38, bg=WHITE, highlightthickness=0, bd=0)
+        canvas.pack(side="left")
+        if kind == "ok":
+            canvas.create_oval(3, 3, 35, 35, fill=GREEN, outline=GREEN)
+            canvas.create_text(19, 20, text="✓", fill=WHITE, font=(FONT, 14, "bold"))
+        elif kind == "fail":
+            canvas.create_oval(3, 3, 35, 35, fill=RED, outline=RED)
+            canvas.create_text(19, 20, text="×", fill=WHITE, font=(FONT, 15, "bold"))
+        elif kind == "downloading":
+            canvas.create_oval(3, 3, 35, 35, outline=BLUE, width=2)
+            canvas.create_text(19, 20, text="↓", fill=BLUE, font=(FONT, 14, "bold"))
+        elif kind == "stopped":
+            canvas.create_oval(3, 3, 35, 35, outline=GRAY, width=2)
+            canvas.create_text(19, 20, text="■", fill=GRAY, font=(FONT, 8))
+        else:
+            canvas.create_oval(3, 3, 35, 35, outline=GRAY, width=2)
+            canvas.create_text(19, 19, text="…", fill=GRAY, font=(FONT, 13, "bold"))
+        return canvas
 
     def _switch_view(self, view: str):
         self.view = view
@@ -261,7 +732,7 @@ class GuiApp:
             messagebox.showwarning(APP_TITLE, "正在下载，先停下来再加载新的。")
             return
         url = self.url_var.get().strip()
-        self.load_button.configure(state="disabled")
+        self.load_button.configure(state="disabled", bg=BLUE_DISABLED)
         self.status_var.set("正在加载作品…")
         self._submit(self._load_works(url))
 
@@ -291,7 +762,7 @@ class GuiApp:
             messagebox.showinfo(APP_TITLE, "未下载这边是空的，没有要下的。")
             return
         self.downloading = True
-        self.download_button.configure(state="disabled")
+        self.download_button.configure(state="disabled", bg=BLUE_DISABLED)
         self.stop_button.configure(state="normal")
         self.status_var.set("开始下载全部作品…")
         self.engine = DownloadEngine(
@@ -315,52 +786,124 @@ class GuiApp:
         current = self.backend.read_settings()
         window = tk.Toplevel(self.root)
         window.title("设置")
-        window.geometry("640x560")
+        window.geometry("700x620")
+        window.minsize(620, 480)
+        window.configure(bg=WHITE)
         window.transient(self.root)
 
-        canvas = tk.Canvas(window)
-        scrollbar = ttk.Scrollbar(
-            window, orient="vertical", command=canvas.yview
-        )
-        frame = ttk.Frame(canvas, padding=10)
+        header = tk.Frame(window, bg=WHITE)
+        header.pack(fill="x", padx=16, pady=(14, 4))
+        tk.Label(header, text="设置", font=(FONT, 13, "bold"), fg=TEXT, bg=WHITE).pack(side="left")
+        tk.Label(
+            header, text="全是点开关，不用打命令", font=(FONT, 9), fg=SUB, bg=WHITE
+        ).pack(side="left", padx=(10, 0))
+
+        canvas = tk.Canvas(window, bg=WHITE, highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(window, orient="vertical", command=canvas.yview)
+        frame = tk.Frame(canvas, bg=WHITE)
         frame.bind(
             "<Configure>",
             lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
         )
-        canvas.create_window((0, 0), window=frame, anchor="nw")
+        frame_window = canvas.create_window((0, 0), window=frame, anchor="nw")
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(frame_window, width=e.width),
+        )
         canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
+        canvas.pack(side="left", fill="both", expand=True, padx=(16, 0), pady=8)
         scrollbar.pack(side="right", fill="y")
 
         variables: dict[str, tk.Variable] = {}
-        for row, (key, label, kind) in enumerate(SETTING_FIELDS):
-            ttk.Label(frame, text=label).grid(
-                row=row, column=0, sticky="w", pady=3
+        text_widgets: dict[str, tk.Text] = {}
+
+        def add_label(parent, text):
+            tk.Label(parent, text=text, font=(FONT, 10), fg=TEXT, bg=WHITE, anchor="w").pack(
+                side="left"
             )
-            if kind == "bool":
-                var = tk.BooleanVar(value=bool(current.get(key)))
-                widget = ttk.Checkbutton(
-                    frame, variable=var, text="开 / 关"
+
+        for key, label, kind in SETTING_FIELDS:
+            if key in _HIDDEN_SETTING_KEYS:
+                continue  # 原始格式参数不露面，原值留着不动
+            if kind == "text":
+                # Cookie：大框 + 粘贴按钮
+                row = tk.Frame(frame, bg=WHITE)
+                row.pack(fill="x", pady=(10, 4))
+                add_label(row, "抖音 Cookie（登录用）")
+                cookie_row = tk.Frame(frame, bg=WHITE)
+                cookie_row.pack(fill="x", pady=(0, 6))
+
+                def _paste_cookie(widget=None):
+                    try:
+                        clip = window.clipboard_get()
+                    except tk.TclError:
+                        clip = ""
+                    if clip.strip() and widget is not None:
+                        widget.delete("1.0", tk.END)
+                        widget.insert("1.0", clip.strip())
+
+                paste_btn = _outline_button(cookie_row, "粘贴", lambda: _paste_cookie(cookie_text))
+                paste_btn.pack(side="right", padx=(10, 0), anchor="n")
+                text_wrap = tk.Frame(
+                    cookie_row, bg=WHITE, highlightbackground=LINE, highlightthickness=1, bd=0
                 )
-            elif kind == "int":
+                text_wrap.pack(side="left", fill="x", expand=True)
+                cookie_text = tk.Text(
+                    text_wrap,
+                    height=4,
+                    width=36,
+                    wrap="word",
+                    relief="flat",
+                    bd=0,
+                    highlightthickness=0,
+                    bg=WHITE,
+                    fg=TEXT,
+                    insertbackground=TEXT,
+                    font=(FONT, 10),
+                )
+                cookie_text.pack(fill="both", expand=True, padx=8, pady=6)
+                cookie_text.insert("1.0", str(current.get(key, "") or ""))
+                bind_context_menu(cookie_text)
+                text_widgets[key] = cookie_text
+                continue
+
+            row = tk.Frame(frame, bg=WHITE)
+            row.pack(fill="x", pady=4)
+            if kind == "bool":
+                clean_label = label.replace("（开/关）", "")
+                add_label(row, clean_label)
+                var = tk.BooleanVar(value=bool(current.get(key)))
+                ToggleSwitch(row, var).pack(side="right")
+                variables[key] = var
+            elif kind == "int" and key in _INT_SETTING_LABELS:
+                add_label(row, _INT_SETTING_LABELS[key])
                 var = tk.StringVar(value=str(current.get(key, "")))
-                widget = ttk.Entry(frame, textvariable=var, width=42)
-            else:
+                wrap, _e = _entry(row, variable=var, width=12)
+                wrap.pack(side="right")
+                variables[key] = var
+            elif kind == "str" and key in _STR_SETTING_LABELS:
+                add_label(row, _STR_SETTING_LABELS[key])
                 var = tk.StringVar(value=str(current.get(key, "") or ""))
-                widget = ttk.Entry(frame, textvariable=var, width=42)
-            widget.grid(row=row, column=1, sticky="w", padx=8, pady=3)
-            variables[key] = var
+                wrap, _e = _entry(row, variable=var, width=30)
+                wrap.pack(side="right")
+                variables[key] = var
+            # 其余没列进大白话清单的项不在界面出现，原值保留不动
+
+        bottom = tk.Frame(window, bg=WHITE)
+        bottom.pack(side="bottom", fill="x", padx=16, pady=12)
 
         def save():
             raw = {key: var.get() for key, var in variables.items()}
+            for key, widget in text_widgets.items():
+                raw[key] = widget.get("1.0", "end-1c")
             updates = coerce_settings(raw, current)
             self._submit(self._apply_settings(updates))
             window.destroy()
             self.status_var.set("设置已保存，马上生效。")
+            self.folder_label.configure(text=_short(self._folder_text(), 44))
 
-        ttk.Button(window, text="保存设置", command=save).pack(
-            side="bottom", pady=8
-        )
+        _primary_button(bottom, "保存设置", save, padx=26).pack(side="right")
+        _outline_button(bottom, "取消", window.destroy).pack(side="right", padx=(0, 10))
 
     async def _apply_settings(self, updates: dict):
         try:
@@ -376,11 +919,17 @@ class GuiApp:
                 self._handle(kind, payload)
         except queue.Empty:
             pass
+        if self.downloading:
+            self._anim_tick += 1
+            if self._anim_tick % 7 == 0 and self.view == "todo":
+                self._refresh_list()
         self.root.after(100, self._poll)
 
     def _handle(self, kind: str, payload):
         if kind == "ready":
             self.status_var.set("打开好了，粘贴主播主页链接，点加载作品。")
+            self.folder_label.configure(text=_short(self._folder_text(), 44))
+            self._refresh_list()
         elif kind == "init_error":
             self.status_var.set(f"打开失败：{payload}")
             messagebox.showerror(APP_TITLE, f"程序打开失败：\n{payload}")
@@ -390,19 +939,14 @@ class GuiApp:
             self.status = {}
             self.view = "todo"
             self.page = 1
-            name = payload["name"] or "（没拿到昵称）"
-            self.author_var.set(
-                f"{name}    作品共 {payload['total']} 个    "
-                f"未下载 {len(self.todo)} 个 · 已完成 {len(self.done)} 个"
-            )
-            self.load_button.configure(state="normal")
+            self._update_author(payload["name"], payload["uid"], payload["total"])
+            self.load_button.configure(state="normal", bg=BLUE)
             self.status_var.set(
-                "加载好了。已下载的已经自动放到已完成那边，"
-                "这边只剩下没下过的。"
+                "加载好了。已下载的已经自动放到已完成那边，这边只剩下没下过的。"
             )
             self._refresh_list()
         elif kind == "load_error":
-            self.load_button.configure(state="normal")
+            self.load_button.configure(state="normal", bg=BLUE)
             self.status_var.set(f"没成：{payload}")
             messagebox.showwarning(APP_TITLE, str(payload))
         elif kind == "engine":
@@ -411,9 +955,8 @@ class GuiApp:
     def _handle_engine(self, event: dict):
         if event.get("event") == "status":
             self.status[event["id"]] = event["status"]
-            done_count = len(self.done)
             self.status_var.set(
-                f"下载中… 已完成 {done_count} 个 · 未下载 {len(self.todo)} 个"
+                f"下载中… 已完成 {len(self.done)} 个 · 未下载 {len(self.todo)} 个"
             )
             if self.view == "todo":
                 self._refresh_list()
@@ -422,7 +965,7 @@ class GuiApp:
         elif event.get("event") == "finished":
             summary = event["summary"]
             self.downloading = False
-            self.download_button.configure(state="normal")
+            self.download_button.configure(state="normal", bg=BLUE)
             self.stop_button.configure(state="disabled")
             if summary["stopped"]:
                 text = (
@@ -452,10 +995,6 @@ class GuiApp:
 
 def main():
     root = tk.Tk()
-    try:
-        ttk.Style(root).theme_use("clam")
-    except tk.TclError:
-        pass
     GuiApp(root)
     root.mainloop()
 
