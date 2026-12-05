@@ -25,7 +25,7 @@ executables = [
     Executable(
         script="gui_main.py",
         icon="./static/images/DouK-Downloader",
-        target_name="DouK-Downloader-GUI",
+        target_name="抖音下载器",
         # 界面程序不需要黑框命令行窗口（只在 Windows 上有这个说法）
         base="Win32GUI" if platform == "win32" else None,
     ),

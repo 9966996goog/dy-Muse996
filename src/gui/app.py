@@ -31,7 +31,7 @@ from src.gui.logic import (
     split_works,
 )
 
-APP_TITLE = "dy下载器 · 主版"
+APP_TITLE = "抖音下载器"
 
 # ---------- 样式（照 v3 预览图） ----------
 FONT = "Microsoft YaHei UI"
