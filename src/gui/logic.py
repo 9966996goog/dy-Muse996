@@ -225,6 +225,7 @@ class DownloadEngine:
 # kind: bool=开/关开关，int=数字，str=一句话，text=长文本（如 Cookie）
 SETTING_FIELDS: list[tuple[str, str, str]] = [
     ("cookie", "抖音 Cookie（登录用）", "text"),
+    ("dark_mode", "深色模式（开/关）", "bool"),
     ("root", "下载根目录（留空就是默认）", "str"),
     ("folder_name", "下载文件夹名", "str"),
     ("name_format", "文件名格式", "str"),

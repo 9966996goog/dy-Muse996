@@ -15,7 +15,7 @@ import asyncio
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 from src.gui.logic import (
     PAGE_SIZE,
@@ -45,11 +45,36 @@ BLUE = "#2563EB"
 BLUE_DARK = "#1D4ED8"
 BLUE_DISABLED = "#9DB9F2"
 THUMB = "#DCE6F5"  # 缩略块浅蓝
+TRACK = "#E5E7EB"  # 下载中进度条的底槽
 GREEN = "#16A34A"
 RED = "#DC2626"
 GRAY = "#9CA3AF"
 
-TYPE_SYMBOL = {"视频": "▶", "图集": "▣", "实况": "◉"}
+# 深色/浅色两套色板：切换时把上面这几个全局颜色整体换掉，
+# 已经画出来的控件再按旧色->新色逐个改色（见 _apply_theme）。
+THEME_ROLES = ("BG", "WHITE", "SOFT", "LINE", "TEXT", "SUB", "THUMB", "TRACK")
+THEMES = {
+    "light": {
+        "BG": "#EEF1F5",
+        "WHITE": "#FFFFFF",
+        "SOFT": "#F1F5F9",
+        "LINE": "#D9DEE6",
+        "TEXT": "#16181D",
+        "SUB": "#6B7280",
+        "THUMB": "#DCE6F5",
+        "TRACK": "#E5E7EB",
+    },
+    "dark": {
+        "BG": "#101216",
+        "WHITE": "#1C2027",
+        "SOFT": "#252A33",
+        "LINE": "#363D49",
+        "TEXT": "#E9EBEF",
+        "SUB": "#A8B0BC",
+        "THUMB": "#2A3852",
+        "TRACK": "#30363F",
+    },
+}
 
 # 设置页不露面的原始参数（保留原值，界面上不出现）：
 # 文件名格式、分隔符、日期格式，以及其余没列进大白话清单的数字/文本项
@@ -153,7 +178,7 @@ def bind_context_menu(widget):
         bg=WHITE,
         fg=TEXT,
         activebackground=BLUE,
-        activeforeground=WHITE,
+        activeforeground="#FFFFFF",
         bd=1,
     )
     menu.add_command(label="粘贴", command=lambda: _cm_paste(widget))
@@ -186,9 +211,9 @@ def _primary_button(parent, text, command, padx=20):
         bd=0,
         highlightthickness=0,
         bg=BLUE,
-        fg=WHITE,
+        fg="#FFFFFF",
         activebackground=BLUE_DARK,
-        activeforeground=WHITE,
+        activeforeground="#FFFFFF",
         disabledforeground="#DCE6F5",
         font=(FONT, 10, "bold"),
         padx=padx,
@@ -249,7 +274,7 @@ class ToggleSwitch(tk.Frame):
             self,
             width=6,
             font=(FONT, 10, "bold"),
-            fg=WHITE,
+            fg="#FFFFFF",
             padx=8,
             pady=4,
             cursor="hand2",
@@ -300,8 +325,14 @@ class GuiApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1280x820")
-        self.root.minsize(1100, 700)
+        # 默认正常大小、屏幕居中打开，不最大化；用户可以自己拉大
+        win_w, win_h = 1020, 660
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(880, 560)
+        self.root.update_idletasks()
+        pos_x = max((self.root.winfo_screenwidth() - win_w) // 2, 0)
+        pos_y = max((self.root.winfo_screenheight() - win_h) // 2, 0)
+        self.root.geometry(f"+{pos_x}+{pos_y}")
         self.root.configure(bg=BG)
 
         self.backend = None
@@ -314,6 +345,8 @@ class GuiApp:
         self.downloading = False
         self.author_name = ""
         self._anim_tick = 0
+        self.dark_mode = False
+        self._wheel_canvases: list = []  # 能用滚轮滚的画布（列表、设置页）
 
         # 后台事件循环线程 + 消息队列
         self.msg: queue.Queue = queue.Queue()
@@ -323,6 +356,7 @@ class GuiApp:
         self._submit(self._init_backend())
 
         self._build_widgets()
+        self._bind_wheel()
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -426,9 +460,24 @@ class GuiApp:
         self.stop_button.configure(state="disabled")
         self._style_tabs()
 
+        # --- 加载中提示（平时藏着，点“加载作品”时才出现） ---
+        self.loading_frame = tk.Frame(inner, bg=WHITE)
+        tk.Label(
+            self.loading_frame,
+            text="正在加载作品…",
+            font=(FONT, 10),
+            fg=SUB,
+            bg=WHITE,
+        ).pack(side="left")
+        self.loading_bar = ttk.Progressbar(
+            self.loading_frame, mode="indeterminate", length=280
+        )
+        self.loading_bar.pack(side="left", padx=(10, 0))
+
         # --- 作品列表（卡片行，可滚动） ---
         list_wrap = tk.Frame(inner, bg=WHITE)
         list_wrap.pack(fill="both", expand=True, pady=(10, 0))
+        self.list_wrap = list_wrap
         self.list_canvas = tk.Canvas(list_wrap, bg=WHITE, highlightthickness=0, bd=0)
         list_scroll = tk.Scrollbar(list_wrap, orient="vertical", command=self.list_canvas.yview)
         self.rows_frame = tk.Frame(self.list_canvas, bg=WHITE)
@@ -444,8 +493,7 @@ class GuiApp:
         self.list_canvas.configure(yscrollcommand=list_scroll.set)
         self.list_canvas.pack(side="left", fill="both", expand=True)
         list_scroll.pack(side="right", fill="y")
-        self.list_canvas.bind("<Enter>", lambda e: self.list_canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self.list_canvas.bind("<Leave>", lambda e: self.list_canvas.unbind_all("<MouseWheel>"))
+        self._wheel_canvases.append(self.list_canvas)
 
         # --- 底部分页 ---
         tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=(10, 0))
@@ -465,18 +513,52 @@ class GuiApp:
             fill="x", pady=(6, 0)
         )
 
+    # ---------- 鼠标滚轮 ----------
+    def _bind_wheel(self):
+        # 全局绑一次，滚的时候看指针落在哪个可滚动区域上，就滚哪个
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(seq, self._on_wheel)
+
     def _on_wheel(self, event):
+        canvas = None
+        widget = getattr(event, "widget", None)
+        while widget is not None:
+            if widget in self._wheel_canvases:
+                canvas = widget
+                break
+            widget = getattr(widget, "master", None)
+        if canvas is None:
+            return
+        num = getattr(event, "num", None)
+        if num == 4:  # Linux 滚轮上
+            steps = -1
+        elif num == 5:  # Linux 滚轮下
+            steps = 1
+        else:
+            delta = getattr(event, "delta", 0) or 0
+            if delta == 0:
+                return
+            steps = int(-delta / 120) or (1 if delta < 0 else -1)
         try:
-            self.list_canvas.yview_scroll(int(-event.delta / 120), "units")
+            canvas.yview_scroll(steps, "units")
         except tk.TclError:
             pass
         return "break"
+
+    # ---------- 加载中提示 ----------
+    def _show_loading(self, show: bool):
+        if show:
+            self.loading_frame.pack(fill="x", pady=(10, 0), before=self.list_wrap)
+            self.loading_bar.start(12)
+        else:
+            self.loading_bar.stop()
+            self.loading_frame.pack_forget()
 
     def _draw_avatar(self, first_char: str):
         self.avatar.delete("all")
         self.avatar.create_oval(3, 3, 43, 43, fill=BLUE, outline=BLUE)
         self.avatar.create_text(
-            23, 24, text=first_char or "主", fill=WHITE, font=(FONT, 13, "bold")
+            23, 24, text=first_char or "主", fill="#FFFFFF", font=(FONT, 13, "bold")
         )
 
     def _style_tabs(self):
@@ -487,9 +569,9 @@ class GuiApp:
             if active:
                 button.configure(
                     bg=BLUE,
-                    fg=WHITE,
+                    fg="#FFFFFF",
                     activebackground=BLUE_DARK,
-                    activeforeground=WHITE,
+                    activeforeground="#FFFFFF",
                     highlightthickness=0,
                     font=(FONT, 10, "bold"),
                 )
@@ -610,10 +692,12 @@ class GuiApp:
         thumb = tk.Frame(row, bg=THUMB, width=84, height=40)
         thumb.pack(side="left", padx=(10, 12), pady=7)
         thumb.pack_propagate(False)
+        # 只写类型文字（视频/图集/实况），不放三角形那种像播放键的符号；
+        # 类型拿不到就空着，不放任何图案
         tk.Label(
             thumb,
-            text=TYPE_SYMBOL.get(type_, "▶"),
-            font=(FONT, 12, "bold"),
+            text=type_,
+            font=(FONT, 11, "bold"),
             fg=BLUE,
             bg=THUMB,
         ).pack(expand=True)
@@ -659,7 +743,7 @@ class GuiApp:
         elif status == "downloading":
             bar_wrap = tk.Frame(parent, bg=WHITE)
             bar_wrap.pack(side="left", padx=(0, 10))
-            track = tk.Frame(bar_wrap, bg="#E5E7EB", width=200, height=14)
+            track = tk.Frame(bar_wrap, bg=TRACK, width=200, height=14)
             track.pack(side="left")
             track.pack_propagate(False)
             fraction = (0.3, 0.55, 0.8)[self._anim_tick % 3]
@@ -685,10 +769,10 @@ class GuiApp:
         canvas.pack(side="left")
         if kind == "ok":
             canvas.create_oval(3, 3, 35, 35, fill=GREEN, outline=GREEN)
-            canvas.create_text(19, 20, text="✓", fill=WHITE, font=(FONT, 14, "bold"))
+            canvas.create_text(19, 20, text="✓", fill="#FFFFFF", font=(FONT, 14, "bold"))
         elif kind == "fail":
             canvas.create_oval(3, 3, 35, 35, fill=RED, outline=RED)
-            canvas.create_text(19, 20, text="×", fill=WHITE, font=(FONT, 15, "bold"))
+            canvas.create_text(19, 20, text="×", fill="#FFFFFF", font=(FONT, 15, "bold"))
         elif kind == "downloading":
             canvas.create_oval(3, 3, 35, 35, outline=BLUE, width=2)
             canvas.create_text(19, 20, text="↓", fill=BLUE, font=(FONT, 14, "bold"))
@@ -734,6 +818,7 @@ class GuiApp:
         url = self.url_var.get().strip()
         self.load_button.configure(state="disabled", bg=BLUE_DISABLED)
         self.status_var.set("正在加载作品…")
+        self._show_loading(True)
         self._submit(self._load_works(url))
 
     async def _load_works(self, url: str):
@@ -813,6 +898,16 @@ class GuiApp:
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True, padx=(16, 0), pady=8)
         scrollbar.pack(side="right", fill="y")
+        # 设置页也能用滚轮滚；窗口关掉时把这个画布从滚轮名单里去掉
+        self._wheel_canvases.append(canvas)
+
+        def _forget_canvas(event=None, _canvas=canvas):
+            if event is not None and event.widget is not window:
+                return
+            if _canvas in self._wheel_canvases:
+                self._wheel_canvases.remove(_canvas)
+
+        window.bind("<Destroy>", _forget_canvas)
 
         variables: dict[str, tk.Variable] = {}
         text_widgets: dict[str, tk.Text] = {}
@@ -917,6 +1012,9 @@ class GuiApp:
             window.destroy()
             self.status_var.set("设置已保存，马上生效。")
             self.folder_label.configure(text=_short(self._folder_text(), 44))
+            # 深色模式开关变了就当场换色（值已经跟着设置一起存好了）
+            if "dark_mode" in updates and bool(updates["dark_mode"]) != self.dark_mode:
+                self._apply_theme(bool(updates["dark_mode"]))
 
         _primary_button(bottom, "保存设置", save, padx=26).pack(side="right")
         _outline_button(bottom, "取消", window.destroy).pack(side="right", padx=(0, 10))
@@ -926,6 +1024,50 @@ class GuiApp:
             await self.backend.apply_settings(updates)
         except Exception as error:  # noqa: BLE001
             self.msg.put(("load_error", f"设置保存后生效失败：{error}"))
+
+    # ---------- 深色模式 ----------
+    def _apply_theme(self, dark: bool):
+        """整体换色：先换全局色板，再把已画出的控件按旧色逐个改成新色，
+        最后重画列表（新画的行直接用新色板）。蓝/绿/红这些功能色两套一样，不动。"""
+        target = THEMES["dark" if dark else "light"]
+        source = THEMES["light" if dark else "dark"]
+        mapping = {source[role]: target[role] for role in THEME_ROLES}
+        # 前景色映射里去掉“表面白”：按钮上写死的白字 #FFFFFF 不能被换成深色
+        fg_mapping = {k: v for k, v in mapping.items() if k != source["WHITE"]}
+        for role, value in target.items():
+            globals()[role] = value
+        self.dark_mode = dark
+        self.root.configure(bg=target["BG"])
+        self._remap_widget(self.root, mapping, fg_mapping)
+        self._style_tabs()
+        self._refresh_list()
+
+    def _remap_widget(self, widget, mapping: dict, fg_mapping: dict):
+        for opt in (
+            "bg",
+            "activebackground",
+            "highlightbackground",
+            "highlightcolor",
+            "insertbackground",
+            "troughcolor",
+        ):
+            self._remap_option(widget, opt, mapping)
+        for opt in ("fg", "activeforeground"):
+            self._remap_option(widget, opt, fg_mapping)
+        for child in widget.winfo_children():
+            self._remap_widget(child, mapping, fg_mapping)
+
+    @staticmethod
+    def _remap_option(widget, opt: str, mapping: dict):
+        try:
+            current = widget.cget(opt)
+        except tk.TclError:
+            return
+        if isinstance(current, str) and current in mapping:
+            try:
+                widget.configure(**{opt: mapping[current]})
+            except tk.TclError:
+                pass
 
     # ---------- 消息处理 ----------
     def _poll(self):
@@ -945,11 +1087,21 @@ class GuiApp:
         if kind == "ready":
             self.status_var.set("打开好了，粘贴主播主页链接，点加载作品。")
             self.folder_label.configure(text=_short(self._folder_text(), 44))
+            # 上次存的深色模式选择，开机就恢复
+            saved_dark = False
+            if self.backend is not None:
+                try:
+                    saved_dark = bool(self.backend.read_settings().get("dark_mode"))
+                except Exception:
+                    saved_dark = False
+            if saved_dark:
+                self._apply_theme(True)
             self._refresh_list()
         elif kind == "init_error":
             self.status_var.set(f"打开失败：{payload}")
             messagebox.showerror(APP_TITLE, f"程序打开失败：\n{payload}")
         elif kind == "loaded":
+            self._show_loading(False)
             self.todo = payload["todo"]
             self.done = payload["done"]
             self.status = {}
@@ -962,6 +1114,7 @@ class GuiApp:
             )
             self._refresh_list()
         elif kind == "load_error":
+            self._show_loading(False)
             self.load_button.configure(state="normal", bg=BLUE)
             self.status_var.set(f"没成：{payload}")
             messagebox.showwarning(APP_TITLE, str(payload))
