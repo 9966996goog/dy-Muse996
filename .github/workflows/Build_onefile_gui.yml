@@ -1,0 +1,47 @@
+name: 构建单文件版抖音下载器
+
+# 只手动触发：打出一个单独的 抖音下载器.exe（PyInstaller onefile），
+# 不带命令行版，不发 Release，只把成品作为 artifact 上传。
+on:
+  workflow_dispatch:
+
+jobs:
+  build-onefile:
+    name: 构建单文件版（Windows）
+    runs-on: windows-latest
+
+    env:
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: 签出存储库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖项
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: 打包单文件 exe
+        run: >
+          pyinstaller --onefile --windowed
+          --name "抖音下载器"
+          --icon "static/images/DouK-Downloader.ico"
+          --add-data "static;static"
+          --add-data "locale;locale"
+          --collect-all curl_cffi
+          --noconfirm
+          gui_main.py
+
+      - name: 上传成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouyinDownloader-OneFile
+          path: dist/抖音下载器.exe
+          if-no-files-found: error

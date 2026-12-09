@@ -15,7 +15,7 @@ import asyncio
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 from src.gui.logic import (
     PAGE_SIZE,
@@ -885,8 +885,24 @@ class GuiApp:
                 add_label(row, _STR_SETTING_LABELS[key])
                 var = tk.StringVar(value=str(current.get(key, "") or ""))
                 wrap, _e = _entry(row, variable=var, width=30)
-                wrap.pack(side="right")
                 variables[key] = var
+                if key == "root":
+                    # 下载目录：加个点选按钮，选完填进旁边的框，保存后写回 root。
+                    # 按钮先 pack 占位，保证一定显示出来；输入框后 pack，用剩余宽度。
+                    def _pick_root(var=var):
+                        start = var.get().strip()
+                        chosen = filedialog.askdirectory(
+                            parent=window,
+                            title="选择下载文件夹",
+                            initialdir=start or None,
+                        )
+                        if chosen:
+                            var.set(chosen)
+
+                    _outline_button(row, "选择文件夹", _pick_root).pack(side="right")
+                    wrap.pack(side="right", padx=(0, 8))
+                else:
+                    wrap.pack(side="right")
             # 其余没列进大白话清单的项不在界面出现，原值保留不动
 
         bottom = tk.Frame(window, bg=WHITE)
