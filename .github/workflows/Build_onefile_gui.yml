@@ -27,6 +27,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
+          pip install customtkinter pillow
 
       - name: 打包单文件 exe
         run: >
@@ -36,6 +37,7 @@ jobs:
           --add-data "static;static"
           --add-data "locale;locale"
           --collect-all curl_cffi
+          --collect-all customtkinter
           --noconfirm
           gui_main.py
 
