@@ -20,6 +20,7 @@ Volume；旧版在 exe 旁边生成的 Volume 会自动搬/合并过去，
 """
 
 import asyncio
+import json
 import queue
 import re
 import threading
@@ -38,11 +39,100 @@ __all__ = [
     "extract_account_url",
     "format_cookie_text",
     "window_size",
+    "load_dark_mode",
+    "save_dark_mode",
+    "THEMES",
+    "enable_dpi_awareness",
 ]
 
 # 构建标识：窗口标题和启动日志都带上，用户一眼能确认
 # 开的是不是最新版，不会跟旧 exe 混淆
 BUILD_LABEL = "12月15日优化版"
+
+# 深色默认开；用户在设置页关掉后记住选择，下次按他的选择打开。
+THEMES = {
+    True: {
+        "bg": "#202124", "surface": "#2B2C30", "input": "#17181A",
+        "fg": "#E8EAED", "sub": "#B0B3B8", "border": "#4A4D52",
+        "button": "#34363B", "button_active": "#41444B",
+        "tab": "#2B2C30", "selected": "#3A3D42", "disabled": "#777C84",
+    },
+    False: {
+        "bg": "#F5F5F5", "surface": "#FFFFFF", "input": "#FFFFFF",
+        "fg": "#262626", "sub": "#6B7280", "border": "#D4D4D4",
+        "button": "#FFFFFF", "button_active": "#EEEEEE",
+        "tab": "#E9E9E9", "selected": "#FFFFFF", "disabled": "#B9C6E4",
+    },
+}
+
+
+def _settings_path() -> Path:
+    from ..app_paths import app_home
+
+    return app_home() / "Volume" / "settings.json"
+
+
+def _read_settings_file(path: Path) -> dict:
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            data = json.loads(path.read_text(encoding=encoding))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def load_dark_mode(path: Path | None = None) -> bool:
+    """没设置过默认深色；明确关掉过才用浅色。"""
+    try:
+        data = _read_settings_file(path or _settings_path())
+    except Exception:
+        return True
+    return data.get("dark_mode") is not False
+
+
+def save_dark_mode(enabled: bool, path: Path | None = None) -> None:
+    """把深色选择写回设置文件，其他设置原样保留。"""
+    target = path or _settings_path()
+    data = _read_settings_file(target)
+    data["dark_mode"] = bool(enabled)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(data, indent=4, ensure_ascii=False), encoding="utf-8-sig"
+    )
+
+def enable_dpi_awareness() -> int | None:
+    """声明 DPI 感知，避免 Windows 缩放把窗口拉伸糊。
+
+    优先 Per-Monitor V2，其次 Per-Monitor/System；返回系统 DPI，
+    拿不到返回 None。非 Windows 或调用失败都不影响打开窗口。
+    """
+    import sys
+
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        try:
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                pass
+            else:
+                raise OSError
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                user32.SetProcessDPIAware()
+        try:
+            return int(user32.GetDpiForSystem())
+        except Exception:
+            return 96
+    except Exception:
+        return None
+
 
 # 下载规则的键（与原版「下载规则设置」完全一致）
 RULE_BOOL_KEYS = (
@@ -383,6 +473,7 @@ class ClickCore:
             # 状态写已保存、框里却空着，用户看着就是没存
             "cookie_text": cookie_text,
             "root": str(download_dir),
+            "dark_mode": getattr(parameter, "dark_mode", True) is not False,
             "record": bool(self.app.config.get("Record")),
             "logger": bool(self.app.config.get("Logger")),
             "accounts_count": len(parameter.accounts_urls),
@@ -1054,6 +1145,17 @@ class ClickCore:
         self.feedback("settings", message)
         return bool(result.get("found") or result.get("already_valid"))
 
+    async def job_set_dark_mode(self, enabled: bool) -> bool:
+        data = self.app.settings.read()
+        data["dark_mode"] = bool(enabled)
+        self.app.settings.update(data)
+        if getattr(self.app, "parameter", None) is not None:
+            self.app.parameter.dark_mode = bool(enabled)
+        message = f"深色模式已改为：{'开' if enabled else '关'}"
+        self.log(message)
+        self.feedback("settings", message)
+        return True
+
     async def job_toggle(self, key: str, name: str = "") -> bool:
         # 原版主菜单的开/关切换：改配置、重读设置、立即生效
         await self.app.change_config(key)
@@ -1152,8 +1254,8 @@ _SUB = "#6B7280"
 _BLUE = "#2563EB"
 _BLUE_ACTIVE = "#1D4ED8"
 _BORDER = "#D4D4D4"
-_FONT = ("Microsoft YaHei UI", 10)
-_FONT_SMALL = ("Microsoft YaHei UI", 9)
+_FONT = ("Microsoft YaHei UI", 11)
+_FONT_SMALL = ("Microsoft YaHei UI", 10)
 
 # 功能与来源：(功能键, 功能名, [(来源键, 来源名), ...])
 FUNCTIONS = (
@@ -1162,7 +1264,6 @@ FUNCTIONS = (
         "批量下载账号作品",
         (
             ("link", "粘贴主页链接"),
-            ("saved", "用已保存的账号"),
             ("txt", "从文本文档读"),
         ),
     ),
@@ -1220,10 +1321,10 @@ _RULE_GROUPS = (
 
 
 def window_size(screen_width: int, screen_height: int) -> tuple[int, int]:
-    """默认窗口大小：正常屏幕 760×520，小屏幕/缩放下按屏幕
+    """默认窗口大小：正常屏幕 820×560，小屏幕/缩放下按屏幕
     收小，保证右边按钮不被裁到屏幕外。"""
-    width = min(760, max(320, screen_width - 32))
-    height = min(520, max(320, screen_height - 72))
+    width = min(820, max(320, screen_width - 32))
+    height = min(560, max(320, screen_height - 72))
     return width, height
 
 
@@ -1234,66 +1335,131 @@ def run_click(core: ClickCore | None = None) -> None:
 
     core = core or ClickCore()
 
+    dpi = enable_dpi_awareness()
     root = tk.Tk()
+    if dpi:
+        try:
+            root.tk.call("tk", "scaling", dpi / 72)
+        except tk.TclError:
+            pass
     root.title(f"抖音下载器 v5.8.1003 点击版（{BUILD_LABEL}）")
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
     width, height = window_size(screen_width, screen_height)
-    root.minsize(min(640, width), min(460, height))
+    root.minsize(min(680, width), min(500, height))
     x = min(max((screen_width - width) // 2, 0), max(screen_width - width, 0))
     y = min(max((screen_height - height) // 2, 0), max(screen_height - height, 0))
     root.geometry(f"{width}x{height}+{x}+{y}")
-    root.configure(background=_BG)
+    dark_state = {"enabled": load_dark_mode()}
+    themed_texts = []
+    themed_menus = []
 
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
     except tk.TclError:
         pass
-    style.configure("TFrame", background=_BG)
-    style.configure("TLabel", background=_BG, foreground=_FG, font=_FONT)
-    style.configure("Sub.TLabel", background=_BG, foreground=_SUB, font=_FONT_SMALL)
-    style.configure(
-        "Title.TLabel", background=_BG, foreground=_FG,
-        font=("Microsoft YaHei UI", 12, "bold"),
-    )
-    style.configure(
-        "TButton", background="#FFFFFF", foreground=_FG,
-        bordercolor=_BORDER, font=_FONT, padding=(12, 5),
-    )
-    style.map("TButton", background=[("active", "#EEEEEE"), ("disabled", _BG)])
-    style.configure(
-        "Blue.TButton", background=_BLUE, foreground="#FFFFFF",
-        bordercolor=_BLUE, font=("Microsoft YaHei UI", 11, "bold"),
-        padding=(20, 7),
-    )
-    style.map(
-        "Blue.TButton",
-        background=[("active", _BLUE_ACTIVE), ("disabled", "#B9C6E4")],
-    )
-    style.configure("TRadiobutton", background=_BG, foreground=_FG, font=_FONT)
-    style.configure("TCheckbutton", background=_BG, foreground=_FG, font=_FONT)
-    style.configure("TLabelframe", background=_BG, bordercolor=_BORDER)
-    style.configure(
-        "TLabelframe.Label", background=_BG, foreground=_FG,
-        font=("Microsoft YaHei UI", 10, "bold"),
-    )
-    style.configure("TNotebook", background=_BG, borderwidth=0)
-    style.configure(
-        "TNotebook.Tab", background="#E9E9E9", foreground=_FG,
-        font=_FONT, padding=(16, 6),
-    )
-    style.map("TNotebook.Tab", background=[("selected", "#FFFFFF")])
-    style.configure("TEntry", fieldbackground="#FFFFFF", foreground=_FG, font=_FONT)
-    style.configure("TSpinbox", fieldbackground="#FFFFFF", foreground=_FG, font=_FONT)
-    style.configure(
-        "Treeview", background="#FFFFFF", fieldbackground="#FFFFFF",
-        foreground=_FG, rowheight=24, font=_FONT,
-    )
-    style.configure(
-        "Treeview.Heading", background=_BG, foreground=_FG,
-        font=("Microsoft YaHei UI", 10, "bold"),
-    )
+
+    def apply_theme(enabled: bool) -> None:
+        """深色/浅色马上生效：所有页签、按钮、输入框、列表、
+        日志区一起换，不用重启。配色干净克制，蓝色按钮保留。"""
+        dark_state["enabled"] = bool(enabled)
+        c = THEMES[bool(enabled)]
+        root.configure(background=c["bg"])
+        style.configure("TFrame", background=c["bg"])
+        style.configure("TLabel", background=c["bg"], foreground=c["fg"], font=_FONT)
+        style.configure(
+            "Sub.TLabel", background=c["bg"], foreground=c["sub"], font=_FONT_SMALL
+        )
+        style.configure(
+            "Title.TLabel", background=c["bg"], foreground=c["fg"],
+            font=("Microsoft YaHei UI", 13, "bold"),
+        )
+        style.configure(
+            "TButton", background=c["button"], foreground=c["fg"],
+            bordercolor=c["border"], font=_FONT, padding=(14, 7),
+        )
+        style.map(
+            "TButton",
+            background=[("active", c["button_active"]), ("disabled", c["bg"])],
+            foreground=[("disabled", c["sub"])],
+        )
+        style.configure(
+            "Blue.TButton", background=_BLUE, foreground="#FFFFFF",
+            bordercolor=_BLUE, font=("Microsoft YaHei UI", 12, "bold"),
+            padding=(22, 8),
+        )
+        style.map(
+            "Blue.TButton",
+            background=[("active", _BLUE_ACTIVE), ("disabled", c["disabled"])],
+        )
+        for widget_style in ("TRadiobutton", "TCheckbutton"):
+            style.configure(
+                widget_style, background=c["bg"], foreground=c["fg"], font=_FONT
+            )
+            style.map(
+                widget_style,
+                background=[("active", c["bg"])],
+                foreground=[("disabled", c["sub"])],
+                indicatorbackground=[("selected", _BLUE), ("!selected", c["input"])],
+            )
+        style.configure("TLabelframe", background=c["bg"], bordercolor=c["border"])
+        style.configure(
+            "TLabelframe.Label", background=c["bg"], foreground=c["fg"],
+            font=("Microsoft YaHei UI", 11, "bold"),
+        )
+        style.configure("TNotebook", background=c["bg"], borderwidth=0)
+        style.configure(
+            "TNotebook.Tab", background=c["tab"], foreground=c["sub"],
+            font=_FONT, padding=(18, 8),
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", c["surface"])],
+            foreground=[("selected", c["fg"])],
+        )
+        for widget_style in ("TEntry", "TSpinbox"):
+            style.configure(
+                widget_style, fieldbackground=c["input"], foreground=c["fg"],
+                insertcolor=c["fg"], bordercolor=c["border"], font=_FONT,
+                padding=(6, 5),
+            )
+        style.configure(
+            "Treeview", background=c["input"], fieldbackground=c["input"],
+            foreground=c["fg"], rowheight=28, font=_FONT,
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", _BLUE)],
+            foreground=[("selected", "#FFFFFF")],
+        )
+        style.configure(
+            "Treeview.Heading", background=c["surface"], foreground=c["fg"],
+            bordercolor=c["border"], font=("Microsoft YaHei UI", 11, "bold"),
+        )
+        style.configure(
+            "Vertical.TScrollbar", background=c["button"],
+            troughcolor=c["bg"], bordercolor=c["border"],
+            arrowcolor=c["fg"], darkcolor=c["button"], lightcolor=c["button"],
+        )
+        style.map(
+            "Vertical.TScrollbar",
+            background=[("active", c["button_active"])],
+        )
+        for text in themed_texts:
+            text.configure(
+                background=c["input"], foreground=c["fg"],
+                insertbackground=c["fg"], selectbackground=_BLUE,
+                selectforeground="#FFFFFF", highlightbackground=c["border"],
+                highlightcolor=c["border"],
+            )
+        for menu in themed_menus:
+            menu.configure(
+                background=c["surface"], foreground=c["fg"],
+                activebackground=_BLUE, activeforeground="#FFFFFF",
+            )
+
+    apply_theme(dark_state["enabled"])
 
     def paste_into(entry) -> None:
         try:
@@ -1306,6 +1472,8 @@ def run_click(core: ClickCore | None = None) -> None:
 
     def add_context_menu(widget, paste=None) -> None:
         menu = tk.Menu(root, tearoff=0)
+        themed_menus.append(menu)
+        apply_theme(dark_state["enabled"])
         if paste is not None:
             menu.add_command(label="粘贴", command=paste)
         menu.add_command(
@@ -1428,10 +1596,7 @@ def run_click(core: ClickCore | None = None) -> None:
             file_row.pack(fill="x", padx=10, pady=(6, 0), before=action_row)
         elif source == "saved":
             saved_hint.configure(
-                text="下载「保存账号」页里存好的全部主播，点「开始」就挨个更新；"
-                "只想下某一个，去「保存账号」页点选他。"
-                if func == "account"
-                else "用设置文件里已保存的合集链接，点「开始」就下载。"
+                text="用设置文件里已保存的合集链接，点「开始」就下载。"
             )
             saved_hint.pack(anchor="w", padx=12, pady=(6, 0), before=action_row)
         elif source == "collection":
@@ -1450,9 +1615,10 @@ def run_click(core: ClickCore | None = None) -> None:
     log_frame = ttk.Frame(page)
     log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
     log_text = tk.Text(
-        log_frame, height=10, wrap="word", font=("Consolas", 9),
+        log_frame, height=10, wrap="word", font=("Microsoft YaHei UI", 10),
         background="#FFFFFF", foreground=_FG, relief="solid", borderwidth=1,
     )
+    themed_texts.append(log_text)
     log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=log_text.yview)
     log_text.configure(yscrollcommand=log_scroll.set, state="disabled")
     log_text.pack(side="left", fill="both", expand=True)
@@ -1479,7 +1645,6 @@ def run_click(core: ClickCore | None = None) -> None:
         path = file_path["path"]
         jobs = {
             ("account", "link"): lambda: core.job_account_link(link),
-            ("account", "saved"): core.job_account_saved,
             ("account", "txt"): lambda: core.job_account_txt(path),
             ("live", "link"): lambda: core.job_live_link(link),
             ("mix", "link"): lambda: core.job_mix_link(link),
@@ -1706,9 +1871,10 @@ def run_click(core: ClickCore | None = None) -> None:
     cookie_frame = ttk.Frame(page_set)
     cookie_frame.pack(fill="x", padx=12, pady=6)
     cookie_text = tk.Text(
-        cookie_frame, height=3, wrap="word", font=("Consolas", 9),
+        cookie_frame, height=3, wrap="word", font=("Microsoft YaHei UI", 10),
         background="#FFFFFF", foreground=_FG, relief="solid", borderwidth=1,
     )
+    themed_texts.append(cookie_text)
     cookie_scroll = ttk.Scrollbar(
         cookie_frame, orient="vertical", command=cookie_text.yview
     )
@@ -1777,6 +1943,30 @@ def run_click(core: ClickCore | None = None) -> None:
         if not ok:
             messagebox.showwarning("暂时不能切换", error, parent=root)
 
+    dark_var = tk.BooleanVar(value=dark_state["enabled"])
+    dark_label = tk.StringVar(
+        value=f"深色模式：{'开' if dark_state['enabled'] else '关'}"
+    )
+
+    def toggle_dark_mode() -> None:
+        enabled = bool(dark_var.get())
+        dark_label.set(f"深色模式：{'开' if enabled else '关'}")
+        apply_theme(enabled)
+        ok, _error = core.submit(
+            "切换深色模式", lambda: core.job_set_dark_mode(enabled), quiet=True
+        )
+        if not ok:
+            # 程序还在准备或有任务时，直接写设置文件记住选择
+            try:
+                save_dark_mode(enabled)
+            except Exception:
+                pass
+
+    chk_dark = ttk.Checkbutton(
+        page_set, textvariable=dark_label, variable=dark_var,
+        command=toggle_dark_mode,
+    )
+    chk_dark.pack(anchor="w", padx=12, pady=2)
     chk_record = ttk.Checkbutton(
         page_set, textvariable=record_label, variable=record_var,
         command=lambda: toggle("Record", record_var, record_label, "作品下载记录"),
@@ -2034,10 +2224,15 @@ def run_click(core: ClickCore | None = None) -> None:
 
     # ---------- 后端事件 ----------
     def append_log(line: str) -> None:
+        append_logs([line])
+
+    def append_logs(new_lines: list[str]) -> None:
+        if not new_lines:
+            return
         at_bottom = log_text.yview()[1] > 0.999
         log_text.configure(state="normal")
-        log_text.insert("end", line + "\n")
-        # 日志太长时只留最近 2000 行，老电脑不卡
+        # 一批日志一次写入、一次限行，下载刷日志快时窗口不卡
+        log_text.insert("end", "\n".join(new_lines) + "\n")
         lines = int(log_text.index("end-1c").split(".")[0])
         if lines > 2000:
             log_text.delete("1.0", f"{lines - 2000}.0")
@@ -2052,7 +2247,7 @@ def run_click(core: ClickCore | None = None) -> None:
             dialog.destroy()
 
         dialog = tk.Toplevel(root)
-        dialog.configure(background=_BG)
+        dialog.configure(background=THEMES[dark_state["enabled"]]["bg"])
         dialog.transient(root)
         dialog.grab_set()
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
@@ -2062,9 +2257,12 @@ def run_click(core: ClickCore | None = None) -> None:
             ttk.Label(dialog, text="点选要下载的合集（可多选）：").pack(
                 anchor="w", padx=12, pady=(12, 4)
             )
+            _c = THEMES[dark_state["enabled"]]
             listbox = tk.Listbox(
                 dialog, selectmode="extended", font=_FONT,
-                background="#FFFFFF", foreground=_FG,
+                background=_c["input"], foreground=_c["fg"],
+                selectbackground=_BLUE, selectforeground="#FFFFFF",
+                highlightbackground=_c["border"], highlightcolor=_c["border"],
             )
             for title in payload:
                 listbox.insert("end", title)
@@ -2168,6 +2366,12 @@ def run_click(core: ClickCore | None = None) -> None:
                 if saved_cookie_text:
                     cookie_text.insert("1.0", saved_cookie_text)
             cookie_shown["value"] = saved_cookie_text
+        if "dark_mode" in status:
+            enabled = bool(status["dark_mode"])
+            dark_var.set(enabled)
+            dark_label.set(f"深色模式：{'开' if enabled else '关'}")
+            if enabled != dark_state["enabled"]:
+                apply_theme(enabled)
         record_var.set(status["record"])
         logger_var.set(status["logger"])
         record_label.set(f"作品下载记录：{'开' if status['record'] else '关'}")
@@ -2182,12 +2386,16 @@ def run_click(core: ClickCore | None = None) -> None:
     def poll_events() -> None:
         if closed["value"]:
             return
+        pending_logs = []
         try:
-            while True:
+            for _ in range(500):
                 kind, payload = core.events.get_nowait()
                 if kind == "log":
-                    append_log(payload)
-                elif kind == "ready":
+                    pending_logs.append(payload)
+                    continue
+                append_logs(pending_logs)
+                pending_logs = []
+                if kind == "ready":
                     apply_status(payload)
                     if not job_var.get():
                         job_var.set("点「开始」下载")
@@ -2234,10 +2442,11 @@ def run_click(core: ClickCore | None = None) -> None:
                     status_var.set("出错了，看日志")
         except queue.Empty:
             pass
-        root.after(80, poll_events)
+        append_logs(pending_logs)
+        root.after(50, poll_events)
 
     refresh_source_row()
     core.start()
-    root.after(80, poll_events)
+    root.after(50, poll_events)
     root.mainloop()
     core.shutdown()

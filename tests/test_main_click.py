@@ -280,7 +280,7 @@ def submit_and_wait(core, title, factory):
 def test_menu_mapping_covers_original_functions():
     mapping = {key: [s for s, _ in sources] for key, _, sources in FUNCTIONS}
     assert mapping == {
-        "account": ["link", "saved", "txt"],
+        "account": ["link", "txt"],
         "live": ["link"],
         "mix": ["link", "saved", "collection", "txt"],
     }
@@ -1168,7 +1168,7 @@ def test_log_wording_not_nagging():
 
 
 def test_window_size_clamped_to_screen():
-    assert main_click.window_size(1920, 1080) == (760, 520)
+    assert main_click.window_size(1920, 1080) == (820, 560)
     width, height = main_click.window_size(700, 500)
     assert width <= 700 - 32 and height <= 500 - 72
     width, height = main_click.window_size(320, 320)
@@ -1241,3 +1241,36 @@ def test_404_file_remembered_and_skipped_next_time(tmp_path):
     # 第三次：已记住，直接跳过，不再联网
     assert once() is False and len(calls) == 2
     assert ("work404", "actual.mp4") in downloader.suppressed_missing_files
+
+
+def test_dark_mode_default_on_and_remembered(tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    # 没设置过默认深色开
+    assert main_click.load_dark_mode(settings) is True
+    main_click.save_dark_mode(False, settings)
+    assert main_click.load_dark_mode(settings) is False
+    main_click.save_dark_mode(True, settings)
+    assert main_click.load_dark_mode(settings) is True
+    # 深色配色对比度够、蓝色按钮保留；字体是微软雅黑 UI 且加大
+    assert main_click.THEMES[True]["bg"] == "#202124"
+    assert main_click.THEMES[True]["fg"] == "#E8EAED"
+    assert main_click._FONT == ("Microsoft YaHei UI", 11)
+    # DPI 感知函数存在；非 Windows 返回 None 不报错
+    assert main_click.enable_dpi_awareness() is None or isinstance(
+        main_click.enable_dpi_awareness(), int
+    )
+
+    core, app = make_core(monkeypatch)
+    try:
+        status, _ = wait_event(core, "ready")
+        assert status["dark_mode"] is True
+        submit_and_wait(
+            core, "切换深色模式", lambda: core.job_set_dark_mode(False)
+        )
+        assert app.settings.data["dark_mode"] is False
+        submit_and_wait(
+            core, "切换深色模式", lambda: core.job_set_dark_mode(True)
+        )
+        assert app.settings.data["dark_mode"] is True
+    finally:
+        core.shutdown()

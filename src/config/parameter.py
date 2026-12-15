@@ -126,6 +126,7 @@ class Parameter:
         file_show_author=True,
         file_show_title=True,
         file_show_id=False,
+        dark_mode=True,
         **kwargs,
     ):
         self.settings = settings
@@ -197,6 +198,7 @@ class Parameter:
         self.ffmpeg = self.__generate_ffmpeg_object(ffmpeg)
         self.live_qualities = self.__check_live_qualities(live_qualities)
         self.original_quality = self.check_bool_false(original_quality)
+        self.dark_mode = dark_mode is not False
         self.douyin_platform = self.check_bool_true(
             douyin_platform,
         )
