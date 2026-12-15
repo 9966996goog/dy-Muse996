@@ -102,7 +102,7 @@ async def split_works(
     works: list[dict],
     has_id: Callable[[str], Awaitable[bool]],
 ) -> tuple[list[dict], list[dict]]:
-    """加载时分流：逐个查 has_id（DownloadRecorder.has_id），已下载直接进已完成。"""
+    """分流：逐个查 has_id（DownloadRecorder.has_id），已下载直接进已完成。"""
     ids = [str(work.get("id") or "") for work in works]
     # 并发查已下载记录：几百个作品逐个查数据库要等半天，一起查快得多
     results = await asyncio.gather(
@@ -247,6 +247,136 @@ class DownloadEngine:
         return summary
 
 
+class PipelineEngine:
+    """边找边下：生产者一页一页把作品递进来，4 个工人立刻开下。
+
+    produce(emit)：找作品的协程，找到一页就 await emit(这一页作品)，
+    全部找完就返回。第一页一到下载就开始，不等全部找完。
+    has_id(work_id)：查已下载记录，下过的直接跳过计数。
+    download_one / is_downloaded 同 DownloadEngine。
+    on_event({"event": "counts", "ok":, "fail":, "skipped":, "seen":})
+    每次计数变化回调；结束回调 {"event": "finished", "summary": {...}}。
+    summary: ok/fail/skipped/seen/stopped/error（找作品中途出错时
+    已排队的照样下完，error 带回出错原因，不假装全部成功）。
+    """
+
+    def __init__(
+        self,
+        download_one: Callable[[dict], Awaitable[None]],
+        is_downloaded: Callable[[dict], Awaitable[bool]],
+        has_id: Callable[[str], Awaitable[bool]],
+        on_event: Optional[Callable[[dict], None]] = None,
+        retries: int = 1,
+        concurrency: int = 4,
+    ):
+        self._download_one = download_one
+        self._is_downloaded = is_downloaded
+        self._has_id = has_id
+        self._on_event = on_event or (lambda event: None)
+        self.retries = max(int(retries), 0)
+        self.concurrency = max(int(concurrency), 1)
+        self.counts = {"ok": 0, "fail": 0, "skipped": 0, "seen": 0}
+        self._stop_requested = False
+        self._task: Optional[asyncio.Task] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def request_stop(self) -> None:
+        self._stop_requested = True
+        task, loop = self._task, self._loop
+        if task is not None and loop is not None and not task.done():
+            loop.call_soon_threadsafe(task.cancel)
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_requested
+
+    def _emit_counts(self) -> None:
+        self._on_event({"event": "counts", **self.counts})
+
+    async def _run_one(self, work: dict) -> None:
+        work_id = str(work.get("id") or "")
+        if work_id and await self._has_id(work_id):
+            self.counts["skipped"] += 1
+            self._emit_counts()
+            return
+        success = False
+        for _attempt in range(self.retries + 1):
+            try:
+                await self._download_one(work)
+                success = bool(await self._is_downloaded(work))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                success = False
+            if success or self._stop_requested:
+                break
+        self.counts["ok" if success else "fail"] += 1
+        self._emit_counts()
+
+    async def run(self, produce) -> dict:
+        self._stop_requested = False
+        self._task = asyncio.current_task()
+        self._loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        error: Optional[str] = None
+
+        async def emit(works) -> None:
+            for work in works:
+                self.counts["seen"] += 1
+                await queue.put(work)
+
+        async def producer() -> None:
+            nonlocal error
+            try:
+                await produce(emit)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # 找作品中途出错，已排队的下完再报
+                error = str(exc)
+            finally:
+                for _ in range(self.concurrency):
+                    await queue.put(None)
+
+        async def worker() -> None:
+            while True:
+                work = await queue.get()
+                if work is None:
+                    return
+                if self._stop_requested:
+                    continue
+                await self._run_one(work)
+
+        tasks = [asyncio.create_task(producer())] + [
+            asyncio.create_task(worker()) for _ in range(self.concurrency)
+        ]
+        stopped = False
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            stopped = True
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._task = None
+        if self._stop_requested:
+            stopped = True
+        summary = {
+            **self.counts,
+            "stopped": stopped,
+            "error": error,
+            "remaining": max(
+                self.counts["seen"]
+                - self.counts["ok"]
+                - self.counts["fail"]
+                - self.counts["skipped"],
+                0,
+            ),
+        }
+        self._on_event({"event": "finished", "summary": dict(summary)})
+        return summary
+
+
 # ---------- 设置页字段 ----------
 # kind: bool=开/关开关，int=数字，str=一句话，text=长文本（如 Cookie）
 SETTING_FIELDS: list[tuple[str, str, str]] = [
@@ -280,7 +410,7 @@ SETTING_FIELDS: list[tuple[str, str, str]] = [
     ("max_size", "文件大小上限（0=不限）", "int"),
     ("timeout", "超时秒数", "int"),
     ("max_retry", "下载失败重试次数", "int"),
-    ("max_pages", "最多加载多少页（0=不限）", "int"),
+    ("max_pages", "最多找多少页（0=不限）", "int"),
     ("original_quality", "原画质量（开/关）", "bool"),
 ]
 
