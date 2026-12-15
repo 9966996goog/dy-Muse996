@@ -58,7 +58,10 @@ class GuiBackend:
         self.tik = TikTok(self.app.parameter, self.app.database, server_mode=True)
 
     # ---------- 加载作品 ----------
-    async def load_works(self, url: str) -> list[dict]:
+    async def load_works(self, url: str, on_progress=None) -> list[dict]:
+        # on_progress(已加载个数, 总数或None)：后端每拉完一页就回调，
+        # 界面靠它实时报数。总数来自账号信息的 aweme_count，拿不到就传 None，
+        # 界面只显示已加载个数，不编假总数。
         url = (url or "").strip()
         if not url:
             raise GuiError("先把主播主页链接粘贴进来，再点加载作品。")
@@ -77,11 +80,26 @@ class GuiBackend:
             )
         except Exception:
             info = None
+        total = None
+        try:
+            count = int((info or {}).get("aweme_count") or 0)
+            if count > 0:
+                total = count
+        except (TypeError, ValueError):
+            total = None
+        if on_progress is not None:
+            on_progress(0, total)
+
+        def _page(loaded: int) -> None:
+            if on_progress is not None:
+                on_progress(loaded, total)
+
         works = await self.tik.deal_account_detail(
             0,
             sec_user_id=sec_user_id,
             tab="post",
             api=True,
+            on_progress=_page,
         )
         if not works:
             raise GuiError(
@@ -89,6 +107,8 @@ class GuiBackend:
                 "去设置里看看 Cookie。"
             )
         works = list(works)
+        if on_progress is not None:
+            on_progress(len(works), total)
         first = works[0]
         self.author_name = (
             (info or {}).get("nickname") or first.get("nickname") or ""

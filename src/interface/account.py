@@ -25,6 +25,7 @@ class Account(API):
         pages: int = None,
         cursor=0,
         count=18,
+        on_progress=None,
         *args,
         **kwargs,
     ):
@@ -38,6 +39,8 @@ class Account(API):
         self.earliest: date = self.check_earliest(earliest)
         self.cursor = cursor
         self.count = count
+        # 界面版用：每拉完一页回调一次已加载个数，让界面能实时报数
+        self.on_progress = on_progress
         self.text = _("账号喜欢作品") if self.favorite else _("账号发布作品")
 
     async def run(
@@ -136,6 +139,11 @@ class Account(API):
         *args,
         **kwargs,
     ):
+        async def page_done():
+            await (callback or self.early_stop)()
+            if self.on_progress is not None:
+                self.on_progress(len(self.response))
+
         await super().run_batch(
             data_key,
             error_text,
@@ -145,7 +153,7 @@ class Account(API):
             data,
             method,
             headers,
-            callback=callback or self.early_stop,
+            callback=page_done,
             *args,
             **kwargs,
         )

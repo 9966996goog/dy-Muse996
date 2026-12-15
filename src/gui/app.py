@@ -450,6 +450,10 @@ class GuiApp:
         self._cover_images: dict[str, object] = {}
         self._cover_pending: set[str] = set()
         self._preview_callbacks: dict[int, object] = {}
+        # 加载计数：后端每拉完一页报一次真实个数，总数拿不到就是 None
+        self._load_count = 0
+        self._load_total = None
+        self._loading_bar_determinate = False
         # 深浅先按预设来；后端起来后读到上次存的 dark_mode 再对齐
         self.dark_mode = THEME_PRESETS[THEME_PRESET]["appearance"] == "dark"
 
@@ -572,12 +576,13 @@ class GuiApp:
 
         # --- 加载中提示（平时藏着，点“加载作品”时才出现） ---
         self.loading_frame = ctk.CTkFrame(inner, fg_color=CARD)
-        ctk.CTkLabel(
+        self.loading_label = ctk.CTkLabel(
             self.loading_frame,
             text="正在加载作品…",
             font=(FONT, 12),
             text_color=SUB_TEXT,
-        ).pack(side="left")
+        )
+        self.loading_label.pack(side="left")
         self.loading_bar = ctk.CTkProgressBar(
             self.loading_frame, mode="indeterminate", width=280, height=12
         )
@@ -608,13 +613,33 @@ class GuiApp:
         ).pack(fill="x", pady=(6, 0))
 
     # ---------- 加载中提示 ----------
+    def _loading_text(self) -> str:
+        if self._load_total:
+            return (
+                f"正在加载作品… 已加载 {self._load_count} / "
+                f"共 {self._load_total} 个"
+            )
+        return f"正在加载作品… 已加载 {self._load_count} 个"
+
     def _show_loading(self, show: bool):
         if show:
             # CTkScrollableFrame 真正被 pack 的是它的外层框，before 要指它
             self.loading_frame.pack(
                 fill="x", pady=(10, 0), before=self.list_frame._parent_frame
             )
-            self.loading_bar.start()
+            self.loading_label.configure(text=self._loading_text())
+            if self._load_total:
+                self.loading_bar.stop()
+                self.loading_bar.configure(mode="determinate")
+                self.loading_bar.set(
+                    min(self._load_count / self._load_total, 1.0)
+                )
+                self._loading_bar_determinate = True
+            else:
+                if self._loading_bar_determinate:
+                    self.loading_bar.configure(mode="indeterminate")
+                    self._loading_bar_determinate = False
+                self.loading_bar.start()
         else:
             self.loading_bar.stop()
             self.loading_frame.pack_forget()
@@ -957,13 +982,20 @@ class GuiApp:
             return
         url = self.url_var.get().strip()
         self.load_button.configure(state="disabled")
-        self.status_var.set("正在加载作品…")
+        self._load_count = 0
+        self._load_total = None
+        self.status_var.set("正在加载作品… 已加载 0 个")
         self._show_loading(True)
         self._submit(self._load_works(url))
 
     async def _load_works(self, url: str):
         try:
-            works = await self.backend.load_works(url)
+            works = await self.backend.load_works(
+                url,
+                on_progress=lambda loaded, total: self.msg.put(
+                    ("load_progress", (loaded, total))
+                ),
+            )
             todo, done = await split_works(works, self.backend.has_id)
             self.msg.put(
                 (
@@ -1043,23 +1075,37 @@ class GuiApp:
         （图片都在后台线程下载，好了再贴上来）。
         """
         type_ = str(work.get("type") or "")
+        # 注意：视频的 downloads 是单个直链字符串，图集/实况才是列表。
+        # 以前直接遍历字符串，把直链拆成一个个字符，播放地址就没了。
+        raw_downloads = work.get("downloads") or []
+        if isinstance(raw_downloads, str):
+            raw_downloads = [raw_downloads]
         downloads = [
-            str(u) for u in (work.get("downloads") or [])
+            str(u) for u in raw_downloads
             if str(u).startswith(("http://", "https://", "file://"))
         ]
+        is_video = type_ == "视频"
         image_urls = [
             u for u in downloads
             if not u.split("?", 1)[0].lower().endswith(_VIDEO_EXTS)
+            and "mime_type=video" not in u
         ]
         if type_ in ("图集", "实况") and image_urls:
             pictures = image_urls
+        elif is_video:
+            # 视频只显示一张封面，不走图集的上一张/下一张
+            pictures = _cover_candidates(work)[:1]
         else:
             pictures = _cover_candidates(work)
-        video_url = next(
-            (u for u in downloads
-             if u.split("?", 1)[0].lower().endswith(_VIDEO_EXTS)),
-            downloads[0] if (type_ == "视频" and downloads) else "",
-        )
+        video_url = ""
+        if is_video:
+            # 直链优先（浏览器直接播动起来的视频）；直链没有就退回
+            # 抖音作品页，保证视频类型一定有播放入口
+            video_url = downloads[0] if downloads else ""
+            if not video_url:
+                video_url = str(work.get("share_url") or "")
+            if not video_url and work.get("id"):
+                video_url = f"https://www.douyin.com/video/{work['id']}"
 
         window = ctk.CTkToplevel(self.root)
         window.title("预览")
@@ -1136,7 +1182,7 @@ class GuiApp:
                 daemon=True,
             ).start()
 
-        if len(pictures) > 1:
+        if type_ in ("图集", "实况") and len(pictures) > 1:
             prev_btn = _outline_button(
                 bar, "上一张",
                 lambda: (state.update(index=state["index"] - 1), show_picture()),
@@ -1159,12 +1205,17 @@ class GuiApp:
                 lambda w=work: self._download_one(w), width=110,
             )
             dl_btn.pack(side="right", padx=(0, 8))
-        if video_url:
+        if is_video and video_url:
+            # 视频预览的大播放按钮：点开用浏览器真播放，不是只看封面。
+            # 不内嵌播放器：Tkinter 内嵌要带整套解码库，老电脑又卡又崩。
             play_btn = _primary_button(
-                bar, "播放视频",
-                lambda u=video_url: webbrowser.open(u), width=110,
+                bar, "▶ 播放视频",
+                lambda u=video_url: webbrowser.open(u), width=150,
             )
-            play_btn.pack(side="right", padx=(0, 8))
+            play_btn.pack(side="left")
+            image_label.bind(
+                "<Button-1>", lambda _e, u=video_url: webbrowser.open(u)
+            )
 
         def _on_preview_close():
             self._preview_callbacks.pop(token, None)
@@ -1332,6 +1383,26 @@ class GuiApp:
         elif kind == "init_error":
             self.status_var.set(f"打开失败：{payload}")
             messagebox.showerror(APP_TITLE, f"程序打开失败：\n{payload}")
+        elif kind == "load_progress":
+            loaded, total = payload
+            # 只往前走不倒退；总数以账号信息为准，加载数超过总数时
+            # 就不再显示总数（免得出现 60/53 这种假象）
+            self._load_count = max(self._load_count, int(loaded or 0))
+            if total:
+                self._load_total = int(total)
+            if self._load_total and self._load_count > self._load_total:
+                self._load_total = None
+            text = self._loading_text()
+            self.loading_label.configure(text=text)
+            self.status_var.set(text)
+            if self._load_total:
+                if not self._loading_bar_determinate:
+                    self.loading_bar.stop()
+                    self.loading_bar.configure(mode="determinate")
+                    self._loading_bar_determinate = True
+                self.loading_bar.set(
+                    min(self._load_count / self._load_total, 1.0)
+                )
         elif kind == "loaded":
             self._show_loading(False)
             self.todo = payload["todo"]
@@ -1342,14 +1413,23 @@ class GuiApp:
             self._update_author(payload["name"], payload["uid"], payload["total"])
             self.load_button.configure(state="normal")
             self.status_var.set(
-                "加载好了。已下载的已经自动放到已完成那边，这边只剩下没下过的。"
+                f"加载好了：共 {payload['total']} 个，"
+                f"未下载 {len(payload['todo'])} 个，"
+                f"已完成 {len(payload['done'])} 个。"
+                "已下载的已经自动放到已完成那边。"
             )
             self._refresh_list()
         elif kind == "load_error":
             self._show_loading(False)
             self.load_button.configure(state="normal")
-            self.status_var.set(f"没成：{payload}")
-            messagebox.showwarning(APP_TITLE, str(payload))
+            if self._load_count:
+                text = (
+                    f"没加载完：已加载 {self._load_count} 个就停了。{payload}"
+                )
+            else:
+                text = f"没成：{payload}"
+            self.status_var.set(text)
+            messagebox.showwarning(APP_TITLE, text)
         elif kind == "cover":
             work_id, pil = payload
             self._cover_pending.discard(work_id)

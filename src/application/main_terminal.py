@@ -562,6 +562,10 @@ class TikTok:
                 )
             )
         acquirer = self._get_account_data_tiktok if tiktok else self._get_account_data
+        if not tiktok and kwargs.get("on_progress") is None:
+            kwargs.pop("on_progress", None)
+        elif tiktok:
+            kwargs.pop("on_progress", None)
         account_data, earliest, latest = await acquirer(
             cookie=cookie,
             proxy=proxy,
