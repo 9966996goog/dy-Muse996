@@ -108,7 +108,9 @@ class Settings:
         "run_command": "",
         "ffmpeg": "",
         "live_qualities": "",
-        "original_quality": False,
+        # 原画质量默认打开：下载时再去要原画地址、和最高画质比大小，
+        # 哪个大下哪个。老用户的一次性迁移见 __check。
+        "original_quality": True,
         "douyin_platform": True,
         "tiktok_platform": False,  # 本版本已删除 TikTok（海外版）功能
         "browser_info": {
@@ -163,6 +165,12 @@ class Settings:
         ),
     )  # 兼容旧版本配置文件
 
+    # 一次性迁移标记：原画质量改成默认打开后，老用户的 settings.json
+    # 里存的是 false，只改默认值对他们没用。新版第一次读到没有这个
+    # 标记的配置时，把 original_quality 打开并写入标记；之后用户在
+    # 设置里自己关掉，标记还在，不会每次启动强行打开。
+    original_quality_migration_key = "_original_quality_default_on_migrated"
+
     def __init__(self, root: "Path", console: "ColorfulConsole"):
         self.root = root
         self.file = "settings.json"
@@ -171,8 +179,12 @@ class Settings:
 
     def __create(self) -> dict:
         """创建默认配置文件"""
+        data = dict(self.default)
+        # 全新安装原画质量本来就是开的，迁移标记直接写好，
+        # 以后用户自己关掉也不会被迁移逻辑重新打开。
+        data[self.original_quality_migration_key] = True
         with self.path.open("w", encoding=self.encode) as f:
-            dump(self.default, f, indent=4, ensure_ascii=False)
+            dump(data, f, indent=4, ensure_ascii=False)
         self.console.info(
             _(
                 "创建默认配置文件 settings.json 成功！\n"
@@ -180,7 +192,7 @@ class Settings:
                 "建议根据实际使用需求修改配置文件 settings.json！\n"
             ),
         )
-        return self.default
+        return data
 
     def read(self) -> dict:
         """读取配置文件，如果没有配置文件，则生成配置文件"""
@@ -194,11 +206,18 @@ class Settings:
             self.console.error(
                 _("配置文件 settings.json 格式错误，请检查 JSON 格式！"),
             )
-            return self.default  # 读取配置文件发生错误时返回空配置
+            # 读取配置文件发生错误时返回默认配置（原画质量默认开）
+            return dict(self.default)
 
     def __check(self, data: dict) -> dict:
         data = self.__compatible_with_old_settings(data)
         update = False
+        if not data.get(self.original_quality_migration_key):
+            # 一次性迁移：老配置里 original_quality 存的是 false，
+            # 第一次用新版时打开它并写标记，之后以用户设置为准。
+            data["original_quality"] = True
+            data[self.original_quality_migration_key] = True
+            update = True
         for key in ["browser_info", "browser_info_tiktok"]:
             if "User-Agent" in data.get(key, {}):
                 del data[key]

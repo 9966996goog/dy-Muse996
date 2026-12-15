@@ -11,9 +11,14 @@ Tkinter 本身不碰网络、不碰数据库，下载时界面不卡、能点停
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
+import re
+import subprocess
+import sys
 import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
@@ -39,9 +44,16 @@ THEME_PRESETS = {
 }
 THEME_PRESET = "A"
 
-CARD = ("#FFFFFF", "#242424")
-BORDER = ("#D9DEE6", "#3F3F3F")
-SUB_TEXT = ("#6B7280", "#9AA3AF")
+# 配色：浅色白卡片配浅灰底，深色深灰卡片配更深的底，
+# 主按钮一直是同一个蓝，深/浅两套都协调。
+BG = ("#EEF1F6", "#16181D")
+CARD = ("#FFFFFF", "#22242B")
+STATUS_BG = ("#F4F7FC", "#1B1E25")
+BORDER = ("#DCE2EC", "#343945")
+SUB_TEXT = ("#687386", "#9AA3B2")
+ACCENT = ("#2563EB", "#3B82F6")
+ACCENT_HOVER = ("#1D4ED8", "#2563EB")
+ENTRY_BG = ("#F8FAFC", "#1B1E25")
 
 
 def _theme_pair(widget_name: str, key: str):
@@ -177,9 +189,13 @@ def _primary_button(parent, text, command, width=None):
     kwargs = {
         "text": text,
         "command": command,
-        "font": (FONT, 12, "bold"),
-        "height": 36,
-        "corner_radius": 8,
+        "font": (FONT, 13, "bold"),
+        "height": 40,
+        "corner_radius": 10,
+        "fg_color": ACCENT,
+        "hover_color": ACCENT_HOVER,
+        "text_color": "#FFFFFF",
+        "text_color_disabled": ("#DCE6F7", "#E8EEF9"),
     }
     if width:
         kwargs["width"] = width
@@ -190,14 +206,14 @@ def _outline_button(parent, text, command, bold=False, width=None):
     kwargs = {
         "text": text,
         "command": command,
-        "font": (FONT, 12, "bold" if bold else "normal"),
-        "height": 36,
-        "corner_radius": 8,
-        "fg_color": "transparent",
+        "font": (FONT, 13, "bold" if bold else "normal"),
+        "height": 40,
+        "corner_radius": 10,
+        "fg_color": CARD,
         "border_width": 1,
-        "border_color": _theme_pair("CTkFrame", "border_color"),
+        "border_color": BORDER,
         "text_color": _theme_pair("CTkLabel", "text_color"),
-        "hover_color": _theme_pair("CTkFrame", "top_fg_color"),
+        "hover_color": STATUS_BG,
     }
     if width:
         kwargs["width"] = width
@@ -208,9 +224,12 @@ def _entry(parent, variable=None, width=None):
     """圆角输入框，带右键菜单（菜单绑在里面真正的 tk 输入控件上）。"""
     kwargs = {
         "textvariable": variable,
-        "height": 36,
-        "corner_radius": 8,
-        "font": (FONT, 12),
+        "height": 40,
+        "corner_radius": 10,
+        "border_width": 1,
+        "border_color": BORDER,
+        "fg_color": ENTRY_BG,
+        "font": (FONT, 13),
     }
     if width:
         kwargs["width"] = width
@@ -219,14 +238,35 @@ def _entry(parent, variable=None, width=None):
     return entry
 
 
-def _short(text: str, limit: int = 52) -> str:
-    text = str(text or "")
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
 def _short(text: str, limit: int = 60) -> str:
     text = str(text or "")
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_URL_RE = re.compile(r"https?://[^\s，。；、）】\"'<>]+")
+
+
+def _extract_url(text: str) -> str:
+    """从一整段分享文字里认出链接；本来就是链接就原样返回。"""
+    text = (text or "").strip()
+    match = _URL_RE.search(text)
+    if match:
+        return match.group(0).rstrip(".,;:!?，。；：！？")
+    return text
+
+
+def _plain_error(payload) -> str:
+    """把后端抛出来的技术报错翻成大白话，认不出的保留原文。"""
+    text = str(payload or "").strip()
+    lowered = text.lower()
+    if any(word in lowered for word in ("cookie", "login", "403", "401", "未登录")):
+        return "抖音不让下，多半是 Cookie 过期了，去设置里重新粘贴一份 Cookie 再试。"
+    if any(
+        word in lowered
+        for word in ("timeout", "timed out", "connection", "network", "超时", "连接")
+    ):
+        return "网络没连上或者太慢，检查一下网络，再点一次开始下载。"
+    return _short(text, 120)
 
 
 class GuiApp:
@@ -234,10 +274,11 @@ class GuiApp:
         _apply_preset()
         self.root = root
         self.root.title(APP_TITLE)
-        # 内容少，窗口就小：680x420 居中打开，不最大化，可自己拉大
-        win_w, win_h = 680, 420
+        # 内容少，窗口就小：700x520 居中打开，不最大化，可自己拉大
+        win_w, win_h = 700, 520
         self.root.geometry(f"{win_w}x{win_h}")
-        self.root.minsize(600, 380)
+        self.root.minsize(620, 480)
+        self.root.configure(fg_color=BG)
         self.root.update_idletasks()
         pos_x = max((self.root.winfo_screenwidth() - win_w) // 2, 0)
         pos_y = max((self.root.winfo_screenheight() - win_h) // 2, 0)
@@ -290,72 +331,105 @@ class GuiApp:
 
     # ---------- 界面 ----------
     def _build_widgets(self):
-        outer = ctk.CTkFrame(self.root, fg_color=_theme_pair("CTk", "fg_color"))
-        outer.pack(fill="both", expand=True, padx=14, pady=12)
+        outer = ctk.CTkFrame(self.root, fg_color=BG)
+        outer.pack(fill="both", expand=True, padx=16, pady=14)
         card = ctk.CTkFrame(
-            outer, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER
+            outer, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER
         )
         card.pack(fill="both", expand=True)
         inner = ctk.CTkFrame(card, fg_color=CARD)
-        inner.pack(fill="both", expand=True, padx=20, pady=18)
+        inner.pack(fill="both", expand=True, padx=26, pady=22)
 
-        ctk.CTkLabel(inner, text="主播主页链接", font=(FONT, 14, "bold")).pack(
-            anchor="w"
+        # 标题：一大一小，先说清这软件干嘛
+        ctk.CTkLabel(inner, text="抖音下载器", font=(FONT, 21, "bold")).pack(anchor="w")
+        ctk.CTkLabel(
+            inner,
+            text="粘贴主播主页链接，点开始下载，剩下的它自己干。",
+            font=(FONT, 12),
+            text_color=SUB_TEXT,
+        ).pack(anchor="w", pady=(4, 0))
+
+        ctk.CTkLabel(inner, text="主播主页链接", font=(FONT, 13, "bold")).pack(
+            anchor="w", pady=(20, 0)
         )
         link_row = ctk.CTkFrame(inner, fg_color=CARD)
         link_row.pack(fill="x", pady=(8, 0))
         self.url_var = tk.StringVar()
         self.url_entry = _entry(link_row, variable=self.url_var)
+        self.url_entry.configure(height=46)
         self.url_entry.pack(side="left", fill="x", expand=True)
-        _outline_button(link_row, "粘贴", self._paste, width=76).pack(
-            side="left", padx=(10, 0)
-        )
-        _outline_button(link_row, "设置", self._open_settings, width=76).pack(
-            side="left", padx=(10, 0)
-        )
+        self.url_entry.bind("<Return>", lambda _event: self._start())
+        paste_button = _outline_button(link_row, "粘贴", self._paste, width=82)
+        paste_button.configure(height=46)
+        paste_button.pack(side="left", padx=(10, 0))
+        settings_button = _outline_button(link_row, "设置", self._open_settings, width=82)
+        settings_button.configure(height=46)
+        settings_button.pack(side="left", padx=(10, 0))
 
         button_row = ctk.CTkFrame(inner, fg_color=CARD)
-        button_row.pack(fill="x", pady=(18, 0))
-        self.start_button = _primary_button(
-            button_row, "开始下载", self._start, width=220
-        )
-        self.start_button.configure(height=44, font=(FONT, 15, "bold"))
-        self.start_button.pack(side="left")
-        self.stop_button = _outline_button(button_row, "停止", self._stop, width=110)
-        self.stop_button.configure(height=44)
-        self.stop_button.pack(side="left", padx=(12, 0))
+        button_row.pack(fill="x", pady=(16, 0))
+        self.stop_button = _outline_button(button_row, "停止", self._stop, width=104)
+        self.stop_button.configure(height=54, font=(FONT, 14))
+        self.stop_button.pack(side="right", padx=(12, 0))
         self.stop_button.configure(state="disabled")
+        self.start_button = _primary_button(button_row, "开始下载", self._start)
+        self.start_button.configure(height=54, font=(FONT, 16, "bold"))
+        self.start_button.pack(side="left", fill="x", expand=True)
 
-        # 进度：一行大字说现在在干嘛，下面一条进度条，再下面一行计数
+        # 进度卡片：一行大字说现在在干嘛，下面一条进度条，再下面一行计数
+        status_card = ctk.CTkFrame(
+            inner, fg_color=STATUS_BG, corner_radius=12, border_width=1,
+            border_color=BORDER,
+        )
+        status_card.pack(fill="x", pady=(20, 0))
+        status_inner = ctk.CTkFrame(status_card, fg_color=STATUS_BG)
+        status_inner.pack(fill="x", padx=16, pady=14)
         self.status_var = tk.StringVar(value="正在打开…")
         ctk.CTkLabel(
-            inner,
+            status_inner,
             textvariable=self.status_var,
-            font=(FONT, 14, "bold"),
+            font=(FONT, 15, "bold"),
             anchor="w",
-            wraplength=600,
+            wraplength=560,
             justify="left",
-        ).pack(fill="x", pady=(26, 0))
-        self.progress_bar = ctk.CTkProgressBar(inner, mode="determinate", height=14)
+        ).pack(fill="x")
+        self.progress_bar = ctk.CTkProgressBar(
+            status_inner,
+            mode="determinate",
+            height=16,
+            corner_radius=8,
+            fg_color=BORDER,
+            progress_color=ACCENT,
+        )
         self.progress_bar.set(0)
         self.progress_bar.pack(fill="x", pady=(12, 0))
         self.count_var = tk.StringVar(value="")
         ctk.CTkLabel(
-            inner,
+            status_inner,
             textvariable=self.count_var,
             font=(FONT, 12),
             text_color=SUB_TEXT,
             anchor="w",
         ).pack(fill="x", pady=(10, 0))
 
+        # 底部：保存位置 + 打开下载文件夹（下完不用自己翻文件夹）
+        bottom_row = ctk.CTkFrame(inner, fg_color=CARD)
+        bottom_row.pack(side="bottom", fill="x", pady=(16, 0))
+        open_button = _outline_button(
+            bottom_row, "打开下载文件夹", self._open_folder, width=140
+        )
+        open_button.configure(height=38, font=(FONT, 12))
+        open_button.pack(side="right")
         self.folder_var = tk.StringVar(value="")
         ctk.CTkLabel(
-            inner,
+            bottom_row,
             textvariable=self.folder_var,
             font=(FONT, 11),
             text_color=SUB_TEXT,
             anchor="w",
-        ).pack(side="bottom", fill="x")
+            wraplength=430,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 12))
 
     # ---------- 进度显示 ----------
     def _set_bar(self, fraction):
@@ -389,23 +463,46 @@ class GuiApp:
     def _refresh_counts(self):
         self.count_var.set(self._counts_text())
 
-    def _folder_text(self) -> str:
+    def _download_dir(self) -> Path:
+        """下载作品实际在哪个文件夹（作者文件夹都建在这里面）。"""
         root = ""
-        folder = ""
         if self.backend is not None:
             try:
-                settings = self.backend.read_settings()
-                root = str(settings.get("root") or "")
-                folder = str(settings.get("folder_name") or "")
+                root = str(self.backend.read_settings().get("root") or "")
+            except Exception:
+                root = ""
+        if root and Path(root).is_dir():
+            return Path(root)
+        # 没改过下载目录：桌面「抖音下载器」文件夹里的 Volume
+        from src.app_paths import app_home
+
+        return app_home() / "Volume"
+
+    def _folder_text(self) -> str:
+        root = ""
+        if self.backend is not None:
+            try:
+                root = str(self.backend.read_settings().get("root") or "")
             except Exception:
                 pass
-        if root and folder:
-            return f"保存位置：{root}\\{folder}"
-        if root:
+        if root and Path(root).is_dir():
             return f"保存位置：{root}"
-        if folder:
-            return f"保存位置：桌面「抖音下载器」文件夹\\Volume\\{folder}"
-        return "保存位置：桌面「抖音下载器」文件夹"
+        return "保存位置：桌面「抖音下载器」文件夹里"
+
+    def _open_folder(self):
+        folder = self._download_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(folder)  # noqa: S606 - 打开用户自己的下载文件夹
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception:
+            messagebox.showwarning(
+                APP_TITLE, f"文件夹没打开，它在：\n{folder}"
+            )
 
     def _refresh_folder(self):
         self.folder_var.set(_short(self._folder_text(), 72))
@@ -422,7 +519,8 @@ class GuiApp:
         except tk.TclError:
             text = ""
         if text.strip():
-            self.url_var.set(text.strip())
+            # 分享文字里夹着链接也能认，只把链接填进来
+            self.url_var.set(_extract_url(text))
 
     def _start(self):
         if self.backend is None:
@@ -430,7 +528,9 @@ class GuiApp:
             return
         if self.busy:
             return
-        url = self.url_var.get().strip()
+        url = _extract_url(self.url_var.get())
+        if url:
+            self.url_var.set(url)
         if not url:
             messagebox.showwarning(APP_TITLE, "先把主播主页链接粘贴进来，再点开始下载。")
             return
@@ -508,71 +608,76 @@ class GuiApp:
         current = self.backend.read_settings()
         window = ctk.CTkToplevel(self.root)
         window.title("设置")
-        window.geometry("700x620")
-        window.minsize(620, 480)
+        window.geometry("720x640")
+        window.minsize(640, 500)
+        window.configure(fg_color=BG)
         window.transient(self.root)
 
-        header = ctk.CTkFrame(window, fg_color=_theme_pair("CTk", "fg_color"))
+        header = ctk.CTkFrame(window, fg_color=BG)
         header.pack(fill="x", padx=16, pady=(14, 4))
-        ctk.CTkLabel(header, text="设置", font=(FONT, 15, "bold")).pack(side="left")
+        ctk.CTkLabel(header, text="设置", font=(FONT, 18, "bold")).pack(side="left")
         ctk.CTkLabel(
             header, text="全是点开关，不用打命令", font=(FONT, 11), text_color=SUB_TEXT
         ).pack(side="left", padx=(10, 0))
 
-        bottom = ctk.CTkFrame(window, fg_color=_theme_pair("CTk", "fg_color"))
+        bottom = ctk.CTkFrame(window, fg_color=BG)
         bottom.pack(side="bottom", fill="x", padx=16, pady=12)
 
-        frame = ctk.CTkScrollableFrame(window, fg_color=_theme_pair("CTk", "fg_color"))
-        frame.pack(side="left", fill="both", expand=True, padx=(16, 0), pady=8)
+        frame = ctk.CTkScrollableFrame(window, fg_color=BG)
+        frame.pack(side="left", fill="both", expand=True, padx=(16, 8), pady=8)
 
         variables: dict[str, tk.Variable] = {}
         text_widgets: dict[str, ctk.CTkTextbox] = {}
+        fields = {key: (label, kind) for key, label, kind in SETTING_FIELDS}
 
         def add_label(parent, text):
-            ctk.CTkLabel(parent, text=text, font=(FONT, 12), anchor="w").pack(side="left")
+            ctk.CTkLabel(parent, text=text, font=(FONT, 13), anchor="w").pack(side="left")
 
-        for key, label, kind in SETTING_FIELDS:
-            if key in _HIDDEN_SETTING_KEYS:
-                continue  # 原始格式参数不露面，原值留着不动
+        def add_setting(parent, key):
+            label, kind = fields[key]
             if kind == "text":
                 # Cookie：大框 + 粘贴按钮
-                row = ctk.CTkFrame(frame, fg_color=_theme_pair("CTk", "fg_color"))
-                row.pack(fill="x", pady=(10, 4))
+                row = ctk.CTkFrame(parent, fg_color=CARD)
+                row.pack(fill="x", pady=(6, 4))
                 add_label(row, "抖音 Cookie（登录用）")
-                cookie_row = ctk.CTkFrame(frame, fg_color=_theme_pair("CTk", "fg_color"))
+                cookie_row = ctk.CTkFrame(parent, fg_color=CARD)
                 cookie_row.pack(fill="x", pady=(0, 6))
+                cookie_text = ctk.CTkTextbox(
+                    cookie_row, height=84, corner_radius=10, border_width=1,
+                    border_color=BORDER, fg_color=ENTRY_BG, font=(FONT, 12),
+                )
 
-                def _paste_cookie(widget=None):
+                def _paste_cookie(widget=cookie_text):
                     try:
                         clip = window.clipboard_get()
                     except tk.TclError:
                         clip = ""
-                    if clip.strip() and widget is not None:
+                    if clip.strip():
                         widget.delete("1.0", tk.END)
                         widget.insert("1.0", clip.strip())
 
-                paste_btn = _outline_button(cookie_row, "粘贴", lambda: _paste_cookie(cookie_text))
+                paste_btn = _outline_button(cookie_row, "粘贴", _paste_cookie, width=82)
                 paste_btn.pack(side="right", padx=(10, 0), anchor="n")
-                cookie_text = ctk.CTkTextbox(cookie_row, height=96, corner_radius=8, font=(FONT, 12))
                 cookie_text.pack(side="left", fill="x", expand=True)
                 cookie_text.insert("1.0", str(current.get(key, "") or ""))
                 bind_context_menu(cookie_text._textbox)
                 text_widgets[key] = cookie_text
-                continue
+                return
 
-            row = ctk.CTkFrame(frame, fg_color=_theme_pair("CTk", "fg_color"))
-            row.pack(fill="x", pady=4)
+            row = ctk.CTkFrame(parent, fg_color=CARD)
+            row.pack(fill="x", pady=5)
             if kind == "bool":
-                clean_label = label.replace("（开/关）", "")
-                add_label(row, clean_label)
+                add_label(row, label.replace("（开/关）", ""))
                 var = tk.BooleanVar(value=bool(current.get(key)))
-                ctk.CTkSwitch(row, text="", variable=var).pack(side="right")
+                ctk.CTkSwitch(
+                    row, text="", variable=var,
+                    progress_color=ACCENT, button_color="#FFFFFF",
+                ).pack(side="right")
                 variables[key] = var
             elif kind == "int" and key in _INT_SETTING_LABELS:
                 add_label(row, _INT_SETTING_LABELS[key])
                 var = tk.StringVar(value=str(current.get(key, "")))
-                entry = _entry(row, variable=var, width=110)
-                entry.pack(side="right")
+                _entry(row, variable=var, width=110).pack(side="right")
                 variables[key] = var
             elif kind == "str" and key in _STR_SETTING_LABELS:
                 add_label(row, _STR_SETTING_LABELS[key])
@@ -580,14 +685,11 @@ class GuiApp:
                 entry = _entry(row, variable=var, width=280)
                 variables[key] = var
                 if key == "root":
-                    # 下载目录：加个点选按钮，选完填进旁边的框，保存后写回 root。
-                    # 按钮先 pack 占位，保证一定显示出来；输入框后 pack，用剩余宽度。
                     def _pick_root(var=var):
-                        start = var.get().strip()
                         chosen = filedialog.askdirectory(
                             parent=window,
                             title="选择下载文件夹",
-                            initialdir=start or None,
+                            initialdir=var.get().strip() or None,
                         )
                         if chosen:
                             var.set(chosen)
@@ -596,7 +698,34 @@ class GuiApp:
                     entry.pack(side="right", padx=(0, 8))
                 else:
                     entry.pack(side="right")
-            # 其余没列进大白话清单的项不在界面出现，原值保留不动
+
+        # 分组显示：常用的排前面，命名细节收进后面两组，不挤成一长串。
+        # 只改显示顺序和分组，所有开关都还在，原值不动。
+        groups = [
+            ("常用", ["cookie", "dark_mode", "original_quality", "root",
+                      "folder_name", "music", "max_retry", "max_pages"]),
+            ("文件夹名字里带什么", ["folder_mode", "folder_show_date",
+                      "folder_show_type", "folder_show_title", "folder_show_id",
+                      "album_threshold", "live_folder_music", "video_root_mode"]),
+            ("文件名里带什么", ["file_show_date", "file_show_type",
+                      "file_show_author", "file_show_title", "file_show_id",
+                      "desc_length"]),
+            ("其他", ["dynamic_cover", "static_cover", "download"]),
+        ]
+        for title, keys in groups:
+            ctk.CTkLabel(frame, text=title, font=(FONT, 14, "bold")).pack(
+                anchor="w", pady=(14, 6)
+            )
+            group_card = ctk.CTkFrame(
+                frame, fg_color=CARD, corner_radius=12, border_width=1,
+                border_color=BORDER,
+            )
+            group_card.pack(fill="x")
+            group_inner = ctk.CTkFrame(group_card, fg_color=CARD)
+            group_inner.pack(fill="x", padx=16, pady=10)
+            for key in keys:
+                if key in fields and key not in _HIDDEN_SETTING_KEYS:
+                    add_setting(group_inner, key)
 
         def save():
             raw = {key: var.get() for key, var in variables.items()}
@@ -708,9 +837,9 @@ class GuiApp:
                 )
                 return
             text = (
-                f"没找完：找到 {self._found} 个就停了。{payload}"
+                f"没找完：找到 {self._found} 个就停了。{_plain_error(payload)}"
                 if self._found
-                else f"没成：{payload}"
+                else f"没成：{_plain_error(payload)}"
             )
             self._finish(text, fraction=0)
             messagebox.showwarning(APP_TITLE, text)
