@@ -1,11 +1,7 @@
-import sys
-from pathlib import Path
+from ..app_paths import app_home
 
-ROOT = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent.parent.parent
-)
+# 打包版：exe 旁边的「抖音下载器」文件夹，生成的文件都收在里面
+ROOT = app_home()
 VOLUME = ROOT.joinpath("Volume")
 VOLUME.mkdir(exist_ok=True)
 VERSION_MAJOR = 5

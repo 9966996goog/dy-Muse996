@@ -100,11 +100,9 @@ def _cover_candidates(work: dict) -> list[str]:
 
 def _covers_dir() -> Path:
     """封面缓存文件夹：程序数据目录 Volume 下面的 cache/covers（和原程序同位置）。"""
-    if getattr(sys, "frozen", False):
-        root = Path(sys.executable).resolve().parent
-    else:
-        root = Path(__file__).resolve().parent.parent.parent
-    folder = root / "Volume" / "cache" / "covers"
+    from ..app_paths import app_home
+
+    folder = app_home() / "Volume" / "cache" / "covers"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -384,10 +382,10 @@ class GuiApp:
         _apply_preset()
         self.root = root
         self.root.title(APP_TITLE)
-        # 默认正常大小、屏幕居中打开，不最大化；用户可以自己拉大
-        win_w, win_h = 1020, 660
+        # 默认小窗口、屏幕居中打开，不最大化；用户可以自己拉大
+        win_w, win_h = 860, 560
         self.root.geometry(f"{win_w}x{win_h}")
-        self.root.minsize(880, 560)
+        self.root.minsize(760, 500)
         self.root.update_idletasks()
         pos_x = max((self.root.winfo_screenwidth() - win_w) // 2, 0)
         pos_y = max((self.root.winfo_screenheight() - win_h) // 2, 0)
@@ -617,7 +615,7 @@ class GuiApp:
         if root:
             return f"下载文件夹：{root}"
         if folder:
-            return f"下载文件夹：默认目录\\{folder}"
+            return f"下载文件夹：抖音下载器\\Volume\\{folder}"
         return "下载文件夹：默认"
 
     def _update_author(self, name: str, uid: str, total: int):

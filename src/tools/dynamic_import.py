@@ -13,10 +13,9 @@ def get_base_dir() -> Path:
     """
     获取基础目录
     """
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    else:
-        return Path(__file__).resolve().parent.parent.parent
+    from ..app_paths import app_home
+
+    return app_home()
 
 
 def load_objects_from_external_py(
