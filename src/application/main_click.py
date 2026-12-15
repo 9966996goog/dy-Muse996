@@ -15,7 +15,8 @@
 （src/app_paths.py）：exe 放哪都用这一套 Cookie、下载记录、
 设置和下载目录，跟主聊天版完全分开，不在 exe 旁边另建
 Volume；旧版在 exe 旁边生成的 Volume 会自动搬/合并过去，
-不覆盖已有的。首次创建时只从主聊天版抄一份 Cookie 免重填。
+不覆盖已有的。点击版 Cookie 为空时，每次启动都会从主
+聊天版/旧位置只补一份 Cookie 过来，免得重填。
 """
 
 import asyncio
@@ -264,6 +265,11 @@ class ClickCore:
         download_dir = parameter.root.joinpath(parameter.folder_name)
         return {
             "cookie_state": bool(parameter.cookie_state),
+            "cookie_saved": bool(
+                parameter.cookie_state
+                or getattr(parameter, "cookie_dict", None)
+                or str(getattr(parameter, "cookie_str", "") or "").strip()
+            ),
             "root": str(download_dir),
             "record": bool(self.app.config.get("Record")),
             "logger": bool(self.app.config.get("Logger")),
@@ -1218,9 +1224,13 @@ def run_click(core: ClickCore | None = None) -> None:
     ttk.Label(page_set, text="Cookie（登录凭证）", style="Title.TLabel").pack(
         anchor="w", padx=12, pady=(12, 2)
     )
+    cookie_status_var = tk.StringVar(value="当前状态：正在确认 Cookie…")
+    ttk.Label(page_set, textvariable=cookie_status_var).pack(
+        anchor="w", padx=12
+    )
     ttk.Label(
         page_set,
-        text="从浏览器复制 Cookie 后，点「从剪贴板粘贴」，再点「保存 Cookie」。",
+        text="要换新的 Cookie 时，从浏览器复制后点「从剪贴板粘贴」，再点「保存 Cookie」。",
         style="Sub.TLabel",
     ).pack(anchor="w", padx=12)
     cookie_text = tk.Text(
@@ -1593,6 +1603,11 @@ def run_click(core: ClickCore | None = None) -> None:
     def apply_status(status) -> None:
         status_var.set(
             "Cookie：已设置" if status["cookie_state"] else "Cookie：未设置"
+        )
+        cookie_status_var.set(
+            "当前状态：Cookie 已保存，不用重新填"
+            if status.get("cookie_saved", status["cookie_state"])
+            else "当前状态：Cookie 还没保存，在下面粘贴后点「保存 Cookie」"
         )
         record_var.set(status["record"])
         logger_var.set(status["logger"])

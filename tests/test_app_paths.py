@@ -2,9 +2,9 @@
 """点击版文件位置测试：自己一个桌面「抖音下载器点击版」文件夹。
 
 exe 放哪都认桌面那一个，跟主聊天版的「抖音下载器」完全分开；
-首次创建、还没有设置时只从主聊天版抄一份 Cookie（不抄记录、
-不抄下载目录）；已有点击版设置绝不覆盖；点击版旧版在 exe
-旁边生成的 Volume 能迁过去且不丢 Cookie 和记录。
+点击版 Cookie 为空时每次启动都从主聊天版/旧位置只补 Cookie
+（不抄记录、不抄下载目录）；点击版已有 Cookie 绝不覆盖；
+点击版旧版在 exe 旁边生成的 Volume 能迁过去且不丢记录。
 """
 
 import json
@@ -81,29 +81,80 @@ def test_existing_click_settings_never_overwritten(tmp_path):
     exe_dir.mkdir(parents=True)
     # 点击版已有自己的设置和记录
     click_volume = desktop / "抖音下载器点击版" / "Volume"
-    write_settings(click_volume, "点击版Cookie", root="")
+    write_settings(click_volume, "点击版Cookie", cookie_tiktok="", root="")
     (click_volume / "DouK-Downloader.db").write_bytes(b"click-db")
     # 主聊天版是另一套 Cookie
-    write_settings(desktop / "抖音下载器" / "Volume", "主聊天Cookie")
+    write_settings(
+        desktop / "抖音下载器" / "Volume", "主聊天Cookie", cookie_tiktok="tk"
+    )
 
     home = app_home(exe_dir=exe_dir, desktop=desktop)
     assert home == desktop / "抖音下载器点击版"
+    # 已有 Cookie 不覆盖；空着的 cookie_tiktok 单独补上
     assert read_cookie(home / "Volume") == "点击版Cookie"
+    assert read_settings(home / "Volume")["cookie_tiktok"] == "tk"
     assert (home / "Volume" / "DouK-Downloader.db").read_bytes() == b"click-db"
 
 
-def test_no_recopy_after_first_run(tmp_path):
+def test_empty_click_cookie_filled_from_main_on_later_run(tmp_path):
+    """用户实测的坑：先打开过旧版，点击版已有空 Cookie 设置，
+    之后每次启动都要能从主聊天版补上，不用重填。"""
     desktop = tmp_path / "Desktop"
     exe_dir = tmp_path / "elsewhere"
     exe_dir.mkdir(parents=True)
-    # 第一次打开时主聊天版还没有 Cookie，点击版建了空设置
+    # 点击版已有一份空 Cookie 设置（旧版打开时建的），
+    # 里面还有自己的其他设置，不能被冲掉
+    click_volume = desktop / "抖音下载器点击版" / "Volume"
+    write_settings(click_volume, "", cookie_tiktok="", root="D:/点击版下载")
+    (click_volume / "DouK-Downloader.db").write_bytes(b"click-db")
+    # 主聊天版有 Cookie（原版存法是字典），也有记录和下载目录
+    main_volume = desktop / "抖音下载器" / "Volume"
+    write_settings(
+        main_volume,
+        {"sessionid_ss": "主聊天Cookie"},
+        cookie_tiktok={"sessionid_ss": "tk"},
+        root="D:/主聊天下载",
+    )
+    (main_volume / "DouK-Downloader.db").write_bytes(b"main-db")
+
     home = app_home(exe_dir=exe_dir, desktop=desktop)
-    write_settings(home / "Volume", "", root="")
-    # 之后主聊天版填了 Cookie，点击版也不再去抄，两边独立
-    write_settings(desktop / "抖音下载器" / "Volume", "主聊天Cookie")
+    data = read_settings(home / "Volume")
+    assert data["cookie"] == {"sessionid_ss": "主聊天Cookie"}
+    assert data["cookie_tiktok"] == {"sessionid_ss": "tk"}
+    # 只补 Cookie：点击版自己的下载目录和记录原样保留
+    assert data["root"] == "D:/点击版下载"
+    assert (home / "Volume" / "DouK-Downloader.db").read_bytes() == b"click-db"
+    # 主聊天版只读不写
+    assert read_cookie(main_volume) == {"sessionid_ss": "主聊天Cookie"}
+
+
+def test_main_without_cookie_keeps_empty_and_no_error(tmp_path):
+    desktop = tmp_path / "Desktop"
+    exe_dir = tmp_path / "elsewhere"
+    exe_dir.mkdir(parents=True)
+    write_settings(desktop / "抖音下载器点击版" / "Volume", "", root="")
+    write_settings(desktop / "抖音下载器" / "Volume", "", root="D:/主聊天下载")
 
     home = app_home(exe_dir=exe_dir, desktop=desktop)
     assert read_cookie(home / "Volume") == ""
+    assert read_settings(home / "Volume")["root"] == ""
+
+
+def test_cookie_found_in_alternate_main_locations(tmp_path):
+    desktop = tmp_path / "Desktop"
+    exe_dir = tmp_path / "elsewhere"
+    exe_dir.mkdir(parents=True)
+    # 点击版 Cookie 是空字典存法，也算没填
+    write_settings(desktop / "抖音下载器点击版" / "Volume", {}, root="")
+    # 主聊天版 settings.json 直接放在文件夹根（旧位置）
+    main_folder = desktop / "抖音下载器"
+    main_folder.mkdir(parents=True)
+    (main_folder / "settings.json").write_text(
+        json.dumps({"cookie": "根目录Cookie"}), encoding="utf-8"
+    )
+
+    home = app_home(exe_dir=exe_dir, desktop=desktop)
+    assert read_cookie(home / "Volume") == "根目录Cookie"
 
 
 def test_old_volume_beside_exe_migrates(tmp_path):
