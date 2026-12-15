@@ -1,0 +1,63 @@
+name: 打包 v1003 点击版
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - click-1003
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: 签出存储库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: 跑界面逻辑测试
+        run: python -m pytest tests/test_main_click.py -q
+
+      - name: 打包单文件 exe
+        shell: pwsh
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed --noupx
+          --name "抖音下载器-v1003点击版"
+          --icon "static/images/DouK-Downloader.ico"
+          --add-data "locale;locale"
+          --add-data "static;static"
+          --collect-all curl_cffi
+          --exclude-module fastapi
+          --exclude-module uvicorn
+          --exclude-module starlette
+          --exclude-module matplotlib
+          --exclude-module numpy
+          --exclude-module pandas
+          --exclude-module PIL
+          --exclude-module pytest
+          click_main.py
+
+      - name: 核对 exe
+        shell: pwsh
+        run: |
+          $exe = Get-Item "dist/抖音下载器-v1003点击版.exe"
+          Write-Host "字节数: $($exe.Length)"
+          $head = [System.IO.File]::ReadAllBytes($exe.FullName)[0..1]
+          if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) { throw "不是 PE 文件" }
+
+      - name: 上传 exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: click-1003-exe
+          path: dist/抖音下载器-v1003点击版.exe
+          if-no-files-found: error
