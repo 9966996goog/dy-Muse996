@@ -359,6 +359,14 @@ class ClickCore:
                 "点「保存账号」存好，再回来点开始。"
             )
             return
+        # 已保存但备注为空的，下载前顺手把主播昵称补上；
+        # 拿不到就空着，不挡下载。已有备注绝不覆盖。
+        try:
+            await self._fill_empty_marks()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
         await self.engine.account_detail_batch()
 
     async def job_account_saved_one(self, url: str) -> None:
@@ -391,6 +399,16 @@ class ClickCore:
         if not sec_user_id:
             self.log(f"{url} 提取账号 sec_user_id 失败")
             return
+        if not str(entry.get("mark") or "").strip():
+            nickname = await self._fetch_nickname(sec_user_id)
+            if nickname:
+                entry = dict(entry, mark=nickname)
+                try:
+                    await self._update_saved_mark(url, nickname)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
         await self.engine.deal_account_detail(
             1,
             **{k: v for k, v in entry.items() if k != "url"},
@@ -425,6 +443,8 @@ class ClickCore:
         if not url:
             self.log("没认出链接。把主播主页链接粘贴进来，再点「保存账号」。")
             return
+        if not (mark or "").strip():
+            mark = await self._nickname_if_needed(url)
         await self._store_saved_account(url, mark=mark)
 
     async def _auto_save_account(self, text: str, links: list) -> None:
@@ -440,7 +460,91 @@ class ClickCore:
             if not sec_user_id:
                 return
             url = f"https://www.douyin.com/user/{sec_user_id}"
-        await self._store_saved_account(url, auto=True)
+        mark = await self._nickname_if_needed(
+            url, sec_user_id=str(links[0]).strip() if links else ""
+        )
+        await self._store_saved_account(url, mark=mark, auto=True)
+
+    def _find_saved_account(self, url: str) -> dict | None:
+        key = _account_key(url)
+        data = self.app.settings.read()
+        for item in data.get("accounts_urls") or []:
+            if isinstance(item, dict) and _account_key(
+                str(item.get("url") or "")
+            ) == key:
+                return item
+        return None
+
+    async def _fetch_nickname(self, sec_user_id: str) -> str:
+        """用原版账号信息接口拿主播昵称；拿不到返回空，不报错。"""
+        sec_user_id = (sec_user_id or "").strip()
+        if not sec_user_id:
+            return ""
+        try:
+            info = await asyncio.wait_for(
+                self.engine.get_user_info_data(
+                    False, sec_user_id=sec_user_id
+                ),
+                timeout=15,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return ""
+        if isinstance(info, dict):
+            return str(info.get("nickname") or "").strip()
+        return ""
+
+    async def _nickname_if_needed(
+        self, url: str, sec_user_id: str = ""
+    ) -> str:
+        """需要自动备注时才去拿昵称：新账号、或已保存但备注
+        为空时。已有备注不拿、更不覆盖。"""
+        existing = self._find_saved_account(url)
+        if existing is not None and str(existing.get("mark") or "").strip():
+            return ""
+        if not sec_user_id:
+            match = _USER_ID_RE.search(url or "")
+            sec_user_id = match.group(1) if match else ""
+        if not sec_user_id:
+            try:
+                sec_user_id = await self.engine.check_sec_user_id(url, False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return ""
+        return await self._fetch_nickname(sec_user_id)
+
+    async def _update_saved_mark(self, url: str, mark: str) -> bool:
+        """给已保存账号补备注名（只补空的），马上生效。"""
+        data = self.app.settings.read()
+        accounts = data.get("accounts_urls") or []
+        changed = False
+        for item in accounts:
+            if (
+                isinstance(item, dict)
+                and _account_key(str(item.get("url") or ""))
+                == _account_key(url)
+                and not str(item.get("mark") or "").strip()
+            ):
+                item["mark"] = mark
+                changed = True
+                break
+        if not changed:
+            return False
+        data["accounts_urls"] = accounts
+        self.app.settings.update(data)
+        await self._refresh_engine()
+        self._emit("saved_accounts", self.list_saved_accounts())
+        return True
+
+    async def _fill_empty_marks(self) -> None:
+        """下载全部前，给备注为空的已保存账号补主播昵称。"""
+        for row in self.list_saved_accounts():
+            if row["enable"] and not row["mark"]:
+                nickname = await self._nickname_if_needed(row["url"])
+                if nickname:
+                    await self._update_saved_mark(row["url"], nickname)
 
     async def _store_saved_account(
         self, url: str, mark: str = "", auto: bool = False
@@ -454,6 +558,20 @@ class ClickCore:
         key = _account_key(url)
         for item in accounts:
             if _account_key(str(item.get("url") or "")) == key:
+                if (mark or "").strip() and not str(
+                    item.get("mark") or ""
+                ).strip():
+                    item["mark"] = mark.strip()
+                    data["accounts_urls"] = accounts
+                    self.app.settings.update(data)
+                    await self._refresh_engine()
+                    self._emit("saved_accounts", self.list_saved_accounts())
+                    self.log(
+                        f"这个主播已经在保存列表里了，备注名已自动填上「{mark.strip()}」。"
+                        if auto
+                        else f"这个账号已经保存过了，备注名已自动填上「{mark.strip()}」。"
+                    )
+                    return
                 if auto:
                     self.log("这个主播已经在保存列表里了，不用重复保存。")
                 else:
@@ -478,9 +596,10 @@ class ClickCore:
         await self._refresh_engine()
         self._emit("saved_accounts", self.list_saved_accounts())
         if auto:
+            name = (mark or "").strip()
             self.log(
-                "已自动保存这个主播到保存账号列表，以后能一键更新；"
-                "不想要了去「保存账号」页点选删掉。"
+                f"已自动保存主播{f'「{name}」' if name else ''}到保存账号列表，"
+                "以后能一键更新；不想要了去「保存账号」页点选删掉。"
             )
             return
         name = (mark or "").strip()

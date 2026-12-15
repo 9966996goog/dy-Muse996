@@ -51,6 +51,7 @@ class FakeDownloader:
 
 class FakeEngine:
     instances = []
+    nickname = ""
 
     def __init__(self, parameter, database, server_mode=False):
         assert server_mode is True  # 只关进度条绘制，不动下载路径
@@ -70,6 +71,9 @@ class FakeEngine:
 
     async def account_detail_batch(self):
         self.calls.append(("account_saved",))
+
+    async def get_user_info_data(self, tiktok=False, cookie=None, proxy=None, sec_user_id=""):
+        return {"nickname": self.nickname} if self.nickname else {}
 
     async def check_sec_user_id(self, url, tiktok=False):
         return "sec-from-" + url.rstrip("/").rsplit("/", 1)[-1]
@@ -227,6 +231,7 @@ class FakeApp:
 def make_core(monkeypatch, disclaimer=1):
     monkeypatch.setattr(main_click, "TikTok", FakeEngine)
     FakeEngine.instances.clear()
+    FakeEngine.nickname = ""
     app = FakeApp(disclaimer=disclaimer)
     core = ClickCore(app_factory=lambda: app)
     core.start()
@@ -697,5 +702,108 @@ def test_paste_account_download_auto_saves_account(monkeypatch):
             ),
         )
         assert core.list_saved_accounts() == []
+    finally:
+        core.shutdown()
+
+
+def test_auto_save_fills_nickname_mark(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        FakeEngine.nickname = "甲主播"
+        drain_logs(core)
+        logs = submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "https://www.douyin.com/user/MS4wAAA"
+            ),
+        )
+        saved = app.settings.data["accounts_urls"]
+        assert len(saved) == 1
+        assert saved[0]["mark"] == "甲主播"
+        assert core.list_saved_accounts()[0]["mark"] == "甲主播"
+        assert any("甲主播" in line for line in logs + drain_logs(core))
+
+        # 已有备注不覆盖：昵称变了也不改用户看到的名字
+        FakeEngine.nickname = "改名后的甲"
+        submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "https://www.douyin.com/user/MS4wAAA"
+            ),
+        )
+        assert app.settings.data["accounts_urls"][0]["mark"] == "甲主播"
+        assert len(app.settings.data["accounts_urls"]) == 1
+    finally:
+        core.shutdown()
+
+
+def test_manual_save_without_mark_fills_nickname_and_empty_mark_later(
+    monkeypatch,
+):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        # 手动保存没填备注：自动补昵称
+        FakeEngine.nickname = "乙主播"
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account(
+                "https://www.douyin.com/user/MS4wBBB"
+            ),
+        )
+        assert app.settings.data["accounts_urls"][0]["mark"] == "乙主播"
+
+        # 用户自己填了备注：不覆盖
+        FakeEngine.nickname = "不该用的名字"
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account(
+                "https://www.douyin.com/user/MS4wCCC", "我填的名字"
+            ),
+        )
+        marks = [a["mark"] for a in app.settings.data["accounts_urls"]]
+        assert marks == ["乙主播", "我填的名字"]
+
+        # 已保存但备注为空，之后下载到他时补上
+        app.settings.data["accounts_urls"].append(
+            {
+                "mark": "",
+                "url": "https://www.douyin.com/user/MS4wDDD",
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": True,
+            }
+        )
+        FakeEngine.nickname = "丁主播"
+        submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "https://www.douyin.com/user/MS4wDDD"
+            ),
+        )
+        marks = [a["mark"] for a in app.settings.data["accounts_urls"]]
+        assert marks == ["乙主播", "我填的名字", "丁主播"]
+    finally:
+        core.shutdown()
+
+
+def test_no_nickname_does_not_block_save_or_download(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        FakeEngine.nickname = ""  # 拿不到昵称
+        submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "https://www.douyin.com/user/MS4wEEE"
+            ),
+        )
+        saved = app.settings.data["accounts_urls"]
+        assert len(saved) == 1
+        assert saved[0]["mark"] == ""
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert ("account_handle", ["sec123"], False) in all_calls
     finally:
         core.shutdown()
