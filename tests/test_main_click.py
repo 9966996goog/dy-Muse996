@@ -181,6 +181,8 @@ class FakeApp:
         self.recorder = FakeRecorder()
         self.parameter = SimpleNamespace(
             cookie_state=True,
+            cookie_dict={"sessionid_ss": "saved-secret", "foo": "bar"},
+            cookie_str="",
             root=Path("/tmp"),
             folder_name="Download",
             accounts_urls=[],
@@ -936,5 +938,50 @@ def test_build_label_and_manual_recover_cookie(monkeypatch):
         all_logs = logs + drain_logs(core)
         assert any("没找到现成 Cookie" in line for line in all_logs)
         assert any("Cookie诊断日志.txt" in line for line in all_logs)
+    finally:
+        core.shutdown()
+
+
+def test_saved_cookie_shown_in_settings_box(monkeypatch):
+    # 字典存法显示成 a=b; c=d，字符串存法原样显示；
+    # 状态写已保存时，框里必须有真东西，不能是空的
+    assert main_click.format_cookie_text(
+        {"sessionid_ss": "saved-secret", "foo": "bar"}
+    ) == "sessionid_ss=saved-secret; foo=bar"
+    assert (
+        main_click.format_cookie_text("sessionid_ss=abc; foo=bar")
+        == "sessionid_ss=abc; foo=bar"
+    )
+    core, app = make_core(monkeypatch)
+    try:
+        status, _seen = wait_event(core, "ready")
+        assert status["cookie_saved"] is True
+        assert status["cookie_text"] == "sessionid_ss=saved-secret; foo=bar"
+        # 字符串存法也原样进状态，界面照着填框
+        app.parameter.cookie_dict = {}
+        app.parameter.cookie_str = "sessionid_ss=str-secret; foo=bar"
+        status = core.status()
+        assert status["cookie_saved"] is True
+        assert status["cookie_text"] == "sessionid_ss=str-secret; foo=bar"
+    finally:
+        core.shutdown()
+
+
+def test_save_cookie_unchanged_does_not_break_saved(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        status, _seen = wait_event(core, "ready")
+        checked_before = app.checked_settings
+        logs = submit_and_wait(
+            core,
+            "保存 Cookie",
+            lambda: core.job_save_cookie(status["cookie_text"]),
+        )
+        logs += drain_logs(core)
+        assert any("没有改动" in line for line in logs)
+        # 没改动保存：不重写 Cookie、不重读设置，已保存的原样还在
+        assert app.cookie.saved is None
+        assert app.checked_settings == checked_before
+        assert core.status()["cookie_text"] == status["cookie_text"]
     finally:
         core.shutdown()

@@ -36,6 +36,7 @@ __all__ = [
     "run_click",
     "parse_links_text",
     "extract_account_url",
+    "format_cookie_text",
 ]
 
 # 构建标识：窗口标题和启动日志都带上，用户一眼能确认
@@ -83,6 +84,32 @@ def extract_account_url(text: str) -> str:
     if not match:
         return ""
     return match.group(0).rstrip(".,;:!?。，；：！？、")
+
+
+def format_cookie_text(value) -> str:
+    """把已保存的 Cookie 显示成设置页框里能看的字符串。
+
+    原版存法有两种：字典转成 a=b; c=d，字符串原样显示。
+    这是用户自己电脑上自己的 Cookie，设置页就该让他看见
+    真东西；日志和诊断里仍然绝不记录这个值。
+    """
+    if isinstance(value, dict):
+        return "; ".join(
+            f"{key}={item}"
+            for key, item in value.items()
+            if item is not None and str(item) != ""
+        )
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+_SESSION_COOKIE_RE = re.compile(r"(?:^|[;\s])sessionid_ss\s*=\s*([^;\s]+)")
+
+
+def cookie_text_has_session(text: str) -> bool:
+    match = _SESSION_COOKIE_RE.search(text or "")
+    return bool(match and match.group(1).strip())
 
 
 def _account_key(url: str) -> str:
@@ -296,14 +323,28 @@ class ClickCore:
         await self.app.check_settings()
         self._build_engine()
 
+    def _current_cookie_text(self) -> str:
+        parameter = getattr(self.app, "parameter", None)
+        dict_text = format_cookie_text(
+            getattr(parameter, "cookie_dict", None)
+        )
+        str_text = format_cookie_text(getattr(parameter, "cookie_str", ""))
+        if dict_text and str_text and str_text not in dict_text:
+            return f"{dict_text}; {str_text}"
+        return dict_text or str_text
+
     def status(self) -> dict:
         parameter = self.app.parameter
         download_dir = parameter.root.joinpath(parameter.folder_name)
+        cookie_text = self._current_cookie_text()
         return {
             "cookie_state": bool(parameter.cookie_state),
-            # 只认带 sessionid_ss 的：残缺 Cookie 显示“已保存”
-            # 会误导用户，下载时又提示未登录
-            "cookie_saved": bool(parameter.cookie_state),
+            # 只认带 sessionid_ss 且值非空的：残缺 Cookie 显示
+            # “已保存”会误导用户，下载时又提示未登录
+            "cookie_saved": cookie_text_has_session(cookie_text),
+            # 设置页输入框直接显示已保存的 Cookie 本身，
+            # 状态写已保存、框里却空着，用户看着就是没存
+            "cookie_text": cookie_text,
             "root": str(download_dir),
             "record": bool(self.app.config.get("Record")),
             "logger": bool(self.app.config.get("Logger")),
@@ -935,6 +976,13 @@ class ClickCore:
             self.log(message)
             self.feedback("settings", message)
             return False
+        if cookie == self._current_cookie_text():
+            # 框里显示的就是已保存的，没改动直接点保存：
+            # 什么都不用做，绝不能把已保存的弄坏或清空
+            message = "Cookie 已经保存好了，没有改动，不用重新保存。"
+            self.log(message)
+            self.feedback("settings", message)
+            return True
         if self.app.cookie.run(cookie, tiktok=False):
             await self._refresh_engine()
             message = "Cookie 已保存，马上生效。"
@@ -1605,18 +1653,28 @@ def run_click(core: ClickCore | None = None) -> None:
     )
     ttk.Label(
         page_set,
-        text="下面这个框平时不用管。Cookie 没补上时先点「自动找回 Cookie」；"
+        text="下面框里就是已经保存的 Cookie，能滚动看全。"
         "只有要换新的 Cookie 时，才从浏览器复制后点「从剪贴板粘贴」，"
-        "再点「保存 Cookie」。",
+        "再点「保存 Cookie」；没改动直接点保存不会弄坏它。",
         style="Sub.TLabel",
         wraplength=700,
     ).pack(anchor="w", padx=12)
+    cookie_frame = ttk.Frame(page_set)
+    cookie_frame.pack(fill="x", padx=12, pady=6)
     cookie_text = tk.Text(
-        page_set, height=3, wrap="word", font=("Consolas", 9),
+        cookie_frame, height=3, wrap="word", font=("Consolas", 9),
         background="#FFFFFF", foreground=_FG, relief="solid", borderwidth=1,
     )
-    cookie_text.pack(fill="x", padx=12, pady=6)
+    cookie_scroll = ttk.Scrollbar(
+        cookie_frame, orient="vertical", command=cookie_text.yview
+    )
+    cookie_text.configure(yscrollcommand=cookie_scroll.set)
+    cookie_text.pack(side="left", fill="x", expand=True)
+    cookie_scroll.pack(side="right", fill="y")
     add_context_menu(cookie_text)
+    # 上次由程序填进框里的已保存 Cookie：状态刷新时只更新
+    # 没被用户改过的框，用户粘贴/编辑的新内容不被覆盖
+    cookie_shown = {"value": ""}
     cookie_row = ttk.Frame(page_set)
     cookie_row.pack(fill="x", padx=12)
 
@@ -2052,6 +2110,16 @@ def run_click(core: ClickCore | None = None) -> None:
             if status.get("cookie_saved", status["cookie_state"])
             else "当前状态：Cookie 还没保存，在下面粘贴后点「保存 Cookie」"
         )
+        # 框里直接显示已保存的 Cookie 本身，和状态对得上；
+        # 用户正在编辑/粘贴的新内容不被状态刷新覆盖
+        saved_cookie_text = status.get("cookie_text") or ""
+        current_cookie_text = cookie_text.get("1.0", "end").strip()
+        if current_cookie_text in ("", cookie_shown["value"]):
+            if current_cookie_text != saved_cookie_text:
+                cookie_text.delete("1.0", "end")
+                if saved_cookie_text:
+                    cookie_text.insert("1.0", saved_cookie_text)
+            cookie_shown["value"] = saved_cookie_text
         record_var.set(status["record"])
         logger_var.set(status["logger"])
         record_label.set(f"作品下载记录：{'开' if status['record'] else '关'}")

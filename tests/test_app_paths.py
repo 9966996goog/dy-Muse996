@@ -317,3 +317,58 @@ def test_manual_recover_cookie_and_diagnostic_has_no_value(tmp_path):
     again = recover_cookie(home=home, exe_dir=exe_dir, desktop=desktop)
     assert again["already_valid"] is True
     assert again["found"] is False
+
+
+def test_engine_settings_read_gbk_cookie(tmp_path):
+    """诊断能读 GBK 设置，引擎 Settings.read 也必须能读到 Cookie。"""
+    from types import SimpleNamespace
+
+    from src.config.settings import Settings
+
+    volume = tmp_path / "Volume"
+    volume.mkdir(parents=True)
+    payload = json.dumps(
+        {
+            "cookie": {"sessionid_ss": "gbk-secret"},
+            "root": "D:/中文下载目录",
+        },
+        ensure_ascii=False,
+    )
+    (volume / "settings.json").write_bytes(payload.encode("gb18030"))
+    console = SimpleNamespace(
+        info=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        print=lambda *a, **k: None,
+    )
+    data = Settings(volume, console).read()
+    assert data["cookie"] == {"sessionid_ss": "gbk-secret"}
+    assert data["root"] == "D:/中文下载目录"
+
+
+def test_engine_settings_unreadable_backed_up_before_update(tmp_path):
+    """设置读不懂时不能拿空配置直接覆盖：写入前先备份原文件。"""
+    from types import SimpleNamespace
+
+    from src.config.settings import Settings
+
+    volume = tmp_path / "Volume"
+    volume.mkdir(parents=True)
+    (volume / "settings.json").write_text(
+        '{"root": "D:/别丢", 坏掉的JSON', encoding="utf-8"
+    )
+    console = SimpleNamespace(
+        info=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        print=lambda *a, **k: None,
+    )
+    settings = Settings(volume, console)
+    data = settings.read()
+    assert data["cookie"] == ""
+    # 改返回值不能污染类上的默认配置
+    data["cookie"] = "sessionid_ss=new-secret"
+    assert Settings.default["cookie"] == ""
+    settings.update(data)
+    backups = list(volume.glob("settings.json.读不懂备份-*"))
+    assert len(backups) == 1
+    assert "别丢" in backups[0].read_text(encoding="utf-8")
+    assert read_cookie(volume) == "sessionid_ss=new-secret"

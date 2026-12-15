@@ -1,7 +1,8 @@
-from json import dump, load
-from json.decoder import JSONDecodeError
+from copy import deepcopy
+from datetime import datetime
+from json import dump, loads
 from platform import system
-from shutil import move
+from shutil import copy2, move
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -168,11 +169,15 @@ class Settings:
         self.file = "settings.json"
         self.path = root.joinpath(self.file)  # 配置文件
         self.console = console
+        # 设置文件读不懂时置位：之后第一次写入前先把原文件
+        # 完整备份，绝不拿默认空配置直接覆盖用户原来的设置
+        self._unreadable = False
 
     def __create(self) -> dict:
         """创建默认配置文件"""
+        data = deepcopy(self.default)
         with self.path.open("w", encoding=self.encode) as f:
-            dump(self.default, f, indent=4, ensure_ascii=False)
+            dump(data, f, indent=4, ensure_ascii=False)
         self.console.info(
             _(
                 "创建默认配置文件 settings.json 成功！\n"
@@ -180,21 +185,42 @@ class Settings:
                 "建议根据实际使用需求修改配置文件 settings.json！\n"
             ),
         )
-        return self.default
+        return data
+
+    @staticmethod
+    def _decode(raw: bytes) -> str | None:
+        """和诊断/自动找回同一套编码兜底：utf-8-sig → gb18030
+        → utf-16。用户手改过或旧工具写出的 GBK 设置，诊断能
+        读到 Cookie，引擎也必须能读到，不能两边说法不一致。"""
+        for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+            try:
+                return raw.decode(encoding)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return None
 
     def read(self) -> dict:
         """读取配置文件，如果没有配置文件，则生成配置文件"""
         self.compatible()
-        try:
-            if self.path.exists():
-                with self.path.open("r", encoding=self.encode) as f:
-                    return self.__check(load(f))
+        if not self.path.exists():
             return self.__create()  # 生成的默认配置文件必须设置 cookie 才可以正常运行
-        except JSONDecodeError:
+        try:
+            text = self._decode(self.path.read_bytes())
+            data = loads(text) if text is not None else None
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            self._unreadable = True
             self.console.error(
-                _("配置文件 settings.json 格式错误，请检查 JSON 格式！"),
+                _(
+                    "配置文件 settings.json 读不懂，先按默认设置运行；"
+                    "原文件不会被直接覆盖，保存新设置前会先备份。"
+                ),
             )
-            return self.default  # 读取配置文件发生错误时返回空配置
+            # 深拷贝：调用方改返回值不能污染类上的默认配置
+            return deepcopy(self.default)
+        self._unreadable = False
+        return self.__check(data)
 
     def __check(self, data: dict) -> dict:
         data = self.__compatible_with_old_settings(data)
@@ -204,7 +230,7 @@ class Settings:
                 del data[key]
         for i, j in self.default.items():
             if i not in data:
-                data[i] = j
+                data[i] = deepcopy(j)
                 update = True
                 self.console.info(
                     _("配置文件 settings.json 缺少参数 {i}，已自动添加该参数！").format(
@@ -217,6 +243,24 @@ class Settings:
 
     def update(self, settings: dict | SimpleNamespace):
         """更新配置文件"""
+        if self._unreadable and self.path.exists():
+            # 原设置读不懂：写新设置前先完整备份原文件，
+            # 用户原来的 Cookie 等内容还能从备份里找回来
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = self.path.with_name(
+                f"settings.json.读不懂备份-{stamp}"
+            )
+            counter = 1
+            while backup.exists():
+                counter += 1
+                backup = self.path.with_name(
+                    f"settings.json.读不懂备份-{stamp}-{counter}"
+                )
+            try:
+                copy2(self.path, backup)
+            except OSError:
+                pass
+            self._unreadable = False
         with self.path.open("w", encoding=self.encode) as f:
             dump(
                 settings if isinstance(settings, dict) else vars(settings),
