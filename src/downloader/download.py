@@ -998,6 +998,23 @@ class Downloader:
                     case _:
                         raise DownloaderError
             except HTTPError as e:
+                status_code = getattr(
+                    getattr(e, "response", None), "status_code", None
+                )
+                if status_code == 404 or "404" in str(e):
+                    # 404 是这个文件在服务器上已经不存在了，同一
+                    # 地址重试多少次都一样，只会白耗几十秒。跟
+                    # 403 一样置上 _no_more_retry 立刻停下，跳过
+                    # 这个文件；作品不记入下载记录，下次下载时
+                    # 还会再试（地址可能已经刷新）
+                    self._no_more_retry = True
+                    self.console.warning(
+                        _(
+                            "{show} 这个文件在服务器上已经不存在了"
+                            "（404），先跳过，下次下载会再试。"
+                        ).format(show=show)
+                    )
+                    return False
                 self.log.warning(
                     _("响应码异常: {error_repr}").format(error_repr=repr(e))
                 )

@@ -480,7 +480,7 @@ def test_saved_accounts_save_dedupe_delete_and_download(monkeypatch):
             {
                 "mark": "甲主播",
                 "url": "https://www.douyin.com/user/MS4wAAA",
-                "tab": "",
+                "tab": "post",
                 "earliest": "",
                 "latest": "",
                 "enable": True,
@@ -678,7 +678,7 @@ def test_paste_account_download_auto_saves_account(monkeypatch):
             {
                 "mark": "",
                 "url": "https://www.douyin.com/user/MS4wAAA",
-                "tab": "",
+                "tab": "post",
                 "earliest": "",
                 "latest": "",
                 "enable": True,
@@ -985,3 +985,96 @@ def test_save_cookie_unchanged_does_not_break_saved(monkeypatch):
         assert core.status()["cookie_text"] == status["cookie_text"]
     finally:
         core.shutdown()
+
+
+def test_encipher_internal_line_not_in_click_log():
+    # 原版内部参数生成提示每次打开都刷，对用户没用，挡掉；
+    # 真错误（如加载失败）不挡
+    lines = []
+    console = main_click.GuiConsole(SimpleNamespace(log=lines.append))
+    console.print("encipher.py 未加载，将使用内置参数生成代码！")
+    assert lines == []
+    console.error("encipher.py 加载失败，无法使用外部参数生成代码！")
+    assert lines == ["encipher.py 加载失败，无法使用外部参数生成代码！"]
+
+
+def test_empty_tab_is_post_without_warning_and_saved_tab_post(monkeypatch):
+    # 旧保存账号 tab 为空：按 post 处理，不报设置错误；
+    # 手改成别的值仍照原样提醒
+    from src.interface.account import Account
+
+    warnings = []
+    account = object.__new__(Account)
+    account.log = SimpleNamespace(warning=warnings.append)
+    account.post_api = "post-api"
+    account.favorite_api = "favorite-api"
+    assert account.check_type("", 3) == ("post-api", False, 99999)
+    assert account.check_type("post", 3) == ("post-api", False, 99999)
+    assert warnings == []
+    assert account.check_type("favorite", 3) == ("favorite-api", True, 3)
+    account.check_type("乱写的", 3)
+    assert len(warnings) == 1 and "tab" in warnings[0]
+
+    # 自动保存的新账号 tab 写 post；老账号空 tab 同步时也按 post
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "https://www.douyin.com/user/MS4wAAA"
+            ),
+        )
+        assert app.settings.data["accounts_urls"][0]["tab"] == "post"
+        assert app.parameter.accounts_urls[0].tab == "post"
+        app.settings.data["accounts_urls"][0]["tab"] = ""
+        core._sync_saved_accounts()
+        assert app.parameter.accounts_urls[0].tab == "post"
+    finally:
+        core.shutdown()
+
+
+def test_download_404_does_not_retry_five_times(tmp_path):
+    # 404 是文件不存在，同地址重试没用：只请求一次就跳过，
+    # 返回失败（不误记成功），日志大白话说明跳过哪个文件
+    from curl_cffi.requests.exceptions import HTTPError
+
+    from src.downloader.download import Downloader
+
+    calls = []
+
+    class FakeClient:
+        async def request(self, method, url, headers=None, stream=True):
+            calls.append(url)
+            raise HTTPError("HTTP Error 404: ")
+
+    warnings = []
+    downloader = object.__new__(Downloader)
+    downloader.semaphore = asyncio.Semaphore(1)
+    downloader.client = FakeClient()
+    downloader.client_tiktok = FakeClient()
+    downloader.headers = {}
+    downloader.headers_tiktok = {}
+    downloader.max_retry = 5
+    downloader.log = SimpleNamespace(
+        info=lambda *a, **k: None, warning=warnings.append,
+        error=warnings.append,
+    )
+    downloader.console = SimpleNamespace(warning=warnings.append)
+
+    result = asyncio.run(
+        downloader.request_file(
+            "https://example.com/gone.mp4",
+            tmp_path / "temp",
+            tmp_path / "actual.mp4",
+            "某作品",
+            "work1",
+            "mp4",
+            SimpleNamespace(),
+            None,
+        )
+    )
+    assert result is False
+    assert len(calls) == 1
+    assert any("404" in line and "跳过" in line for line in warnings)
+    assert not any("重试" in line for line in warnings)

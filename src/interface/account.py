@@ -199,10 +199,12 @@ class Account(API):
         }
 
     def check_type(self, tab: str, pages: int) -> tuple[str, bool, int]:
-        match tab:
+        # tab 为空是旧保存账号的默认存法，按 post 处理不报错；
+        # 手改成其他值仍按原样校验、照样提醒
+        match str(tab or "").strip():
             case "favorite":
                 return self.favorite_api, True, pages
-            case "post":
+            case "post" | "":
                 pass
             case _:
                 self.log.warning(

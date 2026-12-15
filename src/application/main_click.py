@@ -144,7 +144,13 @@ class GuiConsole:
 
     # 原版保存设置时顺手打印的确认话，点击版自己会报结果，
     # 再显示一遍只会让日志看起来像在自言自语
-    _QUIET_LINES = {"保存配置成功！", "修改设置成功！"}
+    _QUIET_LINES = {
+        "保存配置成功！",
+        "修改设置成功！",
+        # 原版内部参数生成方式的提示，每次打开都刷一行，
+        # 对用户没有任何用，挡掉；真加载失败的错误不挡
+        "encipher.py 未加载，将使用内置参数生成代码！",
+    }
 
     def _forward(self, args):
         text = _plain(args)
@@ -557,7 +563,9 @@ class ClickCore:
             SimpleNamespace(
                 mark=item.get("mark", ""),
                 url=str(item["url"]).strip(),
-                tab=item.get("tab", ""),
+                # 旧保存账号 tab 可能是空的，按默认 post 同步，
+                # 不让原版校验每次下载都报 tab 设置错误
+                tab=str(item.get("tab") or "").strip() or "post",
                 earliest=item.get("earliest", ""),
                 latest=item.get("latest", ""),
                 enable=True,
@@ -711,14 +719,25 @@ class ClickCore:
         key = _account_key(url)
         for item in accounts:
             if _account_key(str(item.get("url") or "")) == key:
-                if (mark or "").strip() and not str(
-                    item.get("mark") or ""
-                ).strip():
+                changed = False
+                # 老账号 tab 存的是空的，顺手补成默认 post，
+                # 免得每次下载都报 tab 参数设置错误
+                if not str(item.get("tab") or "").strip():
+                    item["tab"] = "post"
+                    changed = True
+                mark_filled = bool(
+                    (mark or "").strip()
+                    and not str(item.get("mark") or "").strip()
+                )
+                if mark_filled:
                     item["mark"] = mark.strip()
+                    changed = True
+                if changed:
                     data["accounts_urls"] = accounts
                     self.app.settings.update(data)
                     self._sync_saved_accounts()
                     self._emit("saved_accounts", self.list_saved_accounts())
+                if mark_filled:
                     message = (
                         f"这个主播已经在保存列表里了，备注名已自动填上「{mark.strip()}」。"
                         if auto
@@ -742,7 +761,8 @@ class ClickCore:
             {
                 "mark": (mark or "").strip(),
                 "url": url,
-                "tab": "",
+                # tab 写默认 post，写空原版每次下载都报设置错误
+                "tab": "post",
                 "earliest": "",
                 "latest": "",
                 "enable": True,
