@@ -434,7 +434,7 @@ def _preview_output_size(work: dict, max_w: int, max_h: int) -> dict:
 
 def _safe_close_player(player):
     try:
-        player.close_player()
+        player.close()
     except Exception:  # noqa: BLE001
         pass
 
@@ -1200,43 +1200,10 @@ class GuiApp:
 
         # ----- 视频：软件内自动播放 -----
         def make_player(source: str):
-            # 打包版把播放库的 DLL 放在 share/ffpyplayer 下，先告诉系统去哪找
-            base = getattr(sys, "_MEIPASS", None)
-            if base and hasattr(os, "add_dll_directory"):
-                for sub in ("ffmpeg", "sdl"):
-                    folder = os.path.join(base, "share", "ffpyplayer", sub, "bin")
-                    if os.path.isdir(folder):
-                        try:
-                            os.add_dll_directory(folder)
-                        except Exception:  # noqa: BLE001
-                            pass
-            from ffpyplayer.player import MediaPlayer
+            from src.gui.player import PreviewPlayer
 
-            headers = self._preview_headers()
-            # 请求头只对网络直链传，本地文件传了反而打不开
-            lib_opts = {}
-            if str(source).startswith(("http://", "https://")):
-                lib_opts = {
-                    "headers": "".join(
-                        f"{k}: {v}\r\n" for k, v in headers.items()
-                    ),
-                    "reconnect": "1",
-                    "reconnect_streamed": "1",
-                    "reconnect_delay_max": "5",
-                    "rw_timeout": "15000000",
-                }
-            return MediaPlayer(
-                source,
-                ff_opts={
-                    "paused": False,  # 打开就自动播放，不用再点
-                    "out_fmt": "rgb24",
-                    "framedrop": True,
-                    "sn": True,
-                    # 画面先缩到窗口大小再贴，老电脑不解码原图硬贴
-                    **_preview_output_size(work, max_w, max_h),
-                },
-                lib_opts=lib_opts,
-                loglevel="error",
+            return PreviewPlayer(
+                source, self._preview_headers(), max_w, max_h
             )
 
         def start_player(source: str):
@@ -1298,35 +1265,36 @@ class GuiApp:
                     cache_then_play(downloads[0])
                 state["after"] = window.after(100, frame_loop)
                 return
-            try:
-                frame, val = player.get_frame()
-            except Exception:  # noqa: BLE001
-                frame, val = None, "eof"
-            if val == "eof":
+            if getattr(player, "error", None) is not None and not state["sized"]:
+                # 直链播不了：缓存到临时文件自动接着播，不用用户再点
+                if (
+                    not state["fallback_tried"]
+                    and downloads[0].startswith(("http://", "https://"))
+                ):
+                    state["fallback_tried"] = True
+                    state["player"] = None
+                    threading.Thread(
+                        target=lambda: _safe_close_player(player), daemon=True
+                    ).start()
+                    cache_then_play(downloads[0])
+                    state["after"] = window.after(100, frame_loop)
+                    return
+                show_error()
+                return
+            pil, delay, eof = player.get_frame()
+            if eof:
                 state["eof"] = True
                 return  # 停在最后一帧，点画面从头再播
-            delay = 30
-            if frame is not None:
-                img, _pts = frame
+            if pil is not None:
                 try:
-                    from PIL import Image, ImageTk
+                    from PIL import ImageTk
 
-                    w, h = img.get_size()
-                    buf = img.to_memoryview()[0]
-                    pil = Image.frombytes("RGB", (w, h), bytes(buf))
-                    if w > max_w or h > max_h:
-                        pil.thumbnail((max_w, max_h))
-                        w, h = pil.size
                     photo = ImageTk.PhotoImage(pil)
                     state["photo"] = photo
                     label.configure(image=photo, text="")
-                    fit_window(w, h)
+                    fit_window(pil.width, pil.height)
                 except Exception:  # noqa: BLE001
                     pass
-                if isinstance(val, (int, float)):
-                    delay = int(min(max(val * 1000, 5), 50))
-            elif val == "paused":
-                delay = 100
             state["after"] = window.after(delay, frame_loop)
 
         def on_click(event):
@@ -1337,8 +1305,13 @@ class GuiApp:
                 try:
                     if state["eof"]:
                         state["eof"] = False
-                        player.seek(0, relative=False, accurate=False)
-                        player.set_pause(False)
+                        state["player"] = None
+                        threading.Thread(
+                            target=lambda: _safe_close_player(player),
+                            daemon=True,
+                        ).start()
+                        state["started"] = time.time()
+                        start_player(state.get("source") or downloads[0])
                         frame_loop()
                     else:
                         player.toggle_pause()  # 点中间暂停，再点继续
@@ -1384,10 +1357,7 @@ class GuiApp:
             window.destroy()
 
         def _close_player(player):
-            try:
-                player.close_player()
-            except Exception:  # noqa: BLE001
-                pass
+            _safe_close_player(player)
 
         window.protocol("WM_DELETE_WINDOW", on_close)
         # 播放器/缓存好了的消息走主队列回来，在这里接
@@ -1413,6 +1383,7 @@ class GuiApp:
                         show_error()
                     return
                 state["player"] = player
+                state["source"] = source
                 state["started"] = time.time()
             elif kind == "preview_cached":
                 path = rest[0]
