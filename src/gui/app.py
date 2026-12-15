@@ -16,8 +16,10 @@ import asyncio
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.request
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -67,6 +69,8 @@ GRAY = "#9CA3AF"
 # 先显示灰块占位，封面在后台下好了再把真图换进同一个小块里。
 COVER_W, COVER_H = 84, 40
 _COVER_SCALE = 2  # 封面按 2 倍像素做再缩回显示，看着更清楚
+# 封面最多同时下 3 张：一页 20 张一起下+解码，老电脑会卡
+_COVER_SEMAPHORE = threading.Semaphore(3)
 _VIDEO_EXTS = (".mp4", ".mov", ".m3u8", ".ts", ".webm", ".flv", ".mkv")
 
 
@@ -135,6 +139,12 @@ def _fetch_cover(urls: list[str], cache_file: Path) -> bool:
                     continue
                 with Image.open(io.BytesIO(data)) as image:
                     rgb = image.convert("RGB")
+                # 缓存只留够列表和预览用的尺寸，原图几千像素存下来
+                # 占内存又拖慢下次打开，老电脑吃不消
+                if rgb.width > 720:
+                    rgb = rgb.resize(
+                        (720, max(1, round(rgb.height * 720 / rgb.width)))
+                    )
                 temp_file = cache_file.with_name(cache_file.name + ".tmp")
                 rgb.save(temp_file, "JPEG", quality=88)
                 temp_file.replace(cache_file)
@@ -146,8 +156,11 @@ def _fetch_cover(urls: list[str], cache_file: Path) -> bool:
     return False
 
 
-def _make_cover_image(cache_file: Path):
-    """把缓存里的封面做成列表用的圆角小图；做不出来返回 None（继续用灰块）。"""
+def _prepare_cover_pil(cache_file: Path):
+    """把缓存封面裁成列表小图（纯 PIL 活儿，在后台线程里做，不堵界面）。
+
+    做不出来返回 None（继续用灰块）。
+    """
     try:
         from PIL import Image, ImageDraw, ImageOps
 
@@ -164,9 +177,35 @@ def _make_cover_image(cache_file: Path):
         )
         fitted = fitted.convert("RGBA")
         fitted.putalpha(mask)
-        return ctk.CTkImage(
-            light_image=fitted, dark_image=fitted, size=(COVER_W, COVER_H)
-        )
+        return fitted
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fetch_image_pil(url: str, max_w: int = 720):
+    """后台线程里下载一张图并缩小，返回 PIL 图；失败返回 None。"""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+        ),
+        "Referer": "https://www.douyin.com/",
+    }
+    try:
+        import io
+
+        from PIL import Image
+
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = response.read(12 * 1024 * 1024 + 1)
+        if len(data) > 12 * 1024 * 1024:
+            return None
+        with Image.open(io.BytesIO(data)) as image:
+            rgb = image.convert("RGB")
+        if rgb.width > max_w:
+            rgb = rgb.resize((max_w, max(1, round(rgb.height * max_w / rgb.width))))
+        return rgb
     except Exception:  # noqa: BLE001
         return None
 
@@ -400,11 +439,17 @@ class GuiApp:
         self.page = 1
         self.downloading = False
         self.author_name = ""
-        self._anim_tick = 0
+        # 当前页每行的右边区域（状态变化时只改这一行，不整表重建，
+        # 整表重建 20 行控件是老电脑卡死的主因之一）
+        self._row_right: dict[str, object] = {}
+        self._row_work: dict[str, dict] = {}
+        self._last_list_refresh = 0.0
+        self._list_refresh_pending = False
         # 封面：当前页每行左边小块的控件、已做好的封面图、正在后台下的作品
         self._cover_labels: dict[str, object] = {}
         self._cover_images: dict[str, object] = {}
         self._cover_pending: set[str] = set()
+        self._preview_callbacks: dict[int, object] = {}
         # 深浅先按预设来；后端起来后读到上次存的 dark_mode 再对齐
         self.dark_mode = THEME_PRESETS[THEME_PRESET]["appearance"] == "dark"
 
@@ -643,7 +688,11 @@ class GuiApp:
         works, self.page, total_pages = paginate(self._current_list(), self.page)
         self.page_var.set(f"第 {self.page} 页 / 共 {total_pages} 页")
         self._refresh_pager(total_pages)
+        self._last_list_refresh = time.monotonic()
+        self._list_refresh_pending = False
         self._cover_labels = {}
+        self._row_right = {}
+        self._row_work = {}
         for child in self.list_frame.winfo_children():
             child.destroy()
         try:
@@ -726,6 +775,9 @@ class GuiApp:
             height=COVER_H,
         )
         cover_label.pack(side="left", padx=(10, 12), pady=7)
+        cover_label.bind(
+            "<Button-1>", lambda _e, w=work: self._open_preview(w)
+        )
         work_id = str(work.get("id") or "")
         if work_id:
             self._cover_labels[work_id] = cover_label
@@ -751,27 +803,59 @@ class GuiApp:
 
         right = ctk.CTkFrame(row, fg_color=CARD)
         right.pack(side="right", padx=(8, 12))
-        self._make_status(right, status)
+        if work_id:
+            self._row_right[work_id] = right
+            self._row_work[work_id] = work
+        self._fill_row_right(right, work, status)
+
+    def _fill_row_right(self, right, work: dict, status: str):
+        """一行右边：状态文字 + 预览 + 下载（已下载的只有预览）。
+
+        以前右边是个没用的“…”圆圈，现在换成能点的明确按钮。
+        """
+        for child in right.winfo_children():
+            child.destroy()
+        self._make_status_text(right, status)
+        preview_btn = _outline_button(
+            right, "预览", lambda w=work: self._open_preview(w), width=64
+        )
+        preview_btn.configure(height=32)
+        preview_btn.pack(side="left", padx=(0, 8))
+        if status == STATUS_OK:
+            self._status_circle(right, "ok")
+        elif status in ("downloading", "retrying"):
+            btn = _primary_button(right, "下载中…", lambda: None, width=84)
+            btn.configure(height=32, state="disabled")
+            btn.pack(side="left")
+        else:
+            label = "重新下载" if status == STATUS_FAIL else "下载"
+            btn = _primary_button(
+                right, label, lambda w=work: self._download_one(w), width=84
+            )
+            btn.configure(height=32)
+            btn.pack(side="left")
 
     # ---------- 封面 ----------
     def _request_cover(self, work: dict):
-        """给一行的左边小块安排封面：有缓存直接换上，没有就后台去下。"""
+        """给一行的左边小块安排封面：后台限流下载+裁图，界面只贴图。
+
+        以前一页 20 张封面同时下、还在界面线程里解码裁图，
+        老电脑上翻页和下载时都卡。现在最多同时 3 张，裁图也在后台。
+        """
         work_id = str(work.get("id") or "")
         if not work_id:
             return
         if work_id in self._cover_images:
             self._show_cover(work_id)
             return
+        if work_id in self._cover_pending:
+            return
         try:
             cache_file = _cover_cache_file(work_id)
         except Exception:  # noqa: BLE001
             return
-        if cache_file.is_file():
-            if self._load_cover_image(work_id, cache_file):
-                self._show_cover(work_id)
-            return
-        urls = _cover_candidates(work)
-        if not urls or work_id in self._cover_pending:
+        urls = [] if cache_file.is_file() else _cover_candidates(work)
+        if not cache_file.is_file() and not urls:
             return
         self._cover_pending.add(work_id)
         threading.Thread(
@@ -781,19 +865,11 @@ class GuiApp:
         ).start()
 
     def _cover_thread(self, work_id: str, urls: list, cache_file: Path):
-        if _fetch_cover(urls, cache_file):
-            self.msg.put(("cover", work_id))
-        else:
-            self.msg.put(("cover_fail", work_id))
-
-    def _load_cover_image(self, work_id: str, cache_file: Path) -> bool:
-        if work_id in self._cover_images:
-            return True
-        image = _make_cover_image(cache_file)
-        if image is None:
-            return False
-        self._cover_images[work_id] = image
-        return True
+        with _COVER_SEMAPHORE:
+            if urls and not cache_file.is_file():
+                _fetch_cover(urls, cache_file)
+            pil = _prepare_cover_pil(cache_file) if cache_file.is_file() else None
+        self.msg.put(("cover", (work_id, pil)))
 
     def _show_cover(self, work_id: str):
         label = self._cover_labels.get(work_id)
@@ -806,40 +882,19 @@ class GuiApp:
         except Exception:  # noqa: BLE001 - 行已经翻页销毁就算了
             pass
 
-    def _make_status(self, parent, status: str):
-        if status == STATUS_OK:
-            ctk.CTkLabel(parent, text="已下载", font=(FONT, 11), text_color=SUB_TEXT).pack(
+    def _make_status_text(self, parent, status: str):
+        """行右边的一小段状态文字（按钮在 _fill_row_right 里加）。"""
+        text, color = {
+            STATUS_OK: ("已下载", SUB_TEXT),
+            "retrying": ("失败了，正在重下…", RED),
+            STATUS_FAIL: ("下载失败", RED),
+            "downloading": ("正在下载…", SUB_TEXT),
+            "stopped": ("已停止", SUB_TEXT),
+        }.get(status, ("", SUB_TEXT))
+        if text:
+            ctk.CTkLabel(parent, text=text, font=(FONT, 11), text_color=color).pack(
                 side="left", padx=(0, 10)
             )
-            self._status_circle(parent, "ok")
-        elif status == "retrying":
-            ctk.CTkLabel(parent, text="下载失败，正在重新下载…", font=(FONT, 12), text_color=RED).pack(
-                side="left", padx=(0, 10)
-            )
-            self._status_circle(parent, "fail")
-        elif status == STATUS_FAIL:
-            ctk.CTkLabel(parent, text="下载失败", font=(FONT, 12), text_color=RED).pack(
-                side="left", padx=(0, 10)
-            )
-            self._status_circle(parent, "fail")
-        elif status == "downloading":
-            bar = ctk.CTkProgressBar(parent, width=200, height=12)
-            bar.pack(side="left", padx=(0, 10))
-            bar.set((0.3, 0.55, 0.8)[self._anim_tick % 3])
-            ctk.CTkLabel(parent, text="下载中", font=(FONT, 11), text_color=SUB_TEXT).pack(
-                side="left", padx=(0, 10)
-            )
-            self._status_circle(parent, "downloading")
-        elif status == "stopped":
-            ctk.CTkLabel(parent, text="已停止", font=(FONT, 11), text_color=SUB_TEXT).pack(
-                side="left", padx=(0, 10)
-            )
-            self._status_circle(parent, "stopped")
-        else:  # wait
-            ctk.CTkLabel(parent, text="排队等待", font=(FONT, 11), text_color=SUB_TEXT).pack(
-                side="left", padx=(0, 10)
-            )
-            self._status_circle(parent, "wait")
 
     @staticmethod
     def _status_circle(parent, kind: str):
@@ -885,16 +940,11 @@ class GuiApp:
 
     # ---------- 动作 ----------
     def _paste(self):
-        text = ""
+        # 直接用 Tk 自带剪贴板，不再带 pyperclip 这个库
         try:
-            import pyperclip
-
-            text = pyperclip.paste() or ""
-        except Exception:
-            try:
-                text = self.root.clipboard_get()
-            except tk.TclError:
-                text = ""
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
         if text.strip():
             self.url_var.set(text.strip())
 
@@ -930,28 +980,198 @@ class GuiApp:
         except Exception as error:  # noqa: BLE001
             self.msg.put(("load_error", str(error)))
 
+    def _start_engine(self, works: list[dict], single: bool):
+        """开一轮下载（全部或单独一条），都在后台事件循环线程里跑。
+
+        界面线程不碰下载；进度靠队列回主线程，且只改对应那一行。
+        一次只跑一轮，老电脑不并发抢资源。
+        """
+        self.downloading = True
+        self.download_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.engine = DownloadEngine(
+            self.backend.download_one,
+            self.backend.is_downloaded,
+            on_event=lambda event: self.msg.put(("engine", event)),
+        )
+        if single:
+            work = works[0]
+            self.status_var.set("正在下载这一条…")
+
+            async def _run_single():
+                # 临时列表装这一条：下好引擎会把它挪进 done，
+                # 界面收到 finished 后再把它从未下载列表里拿掉
+                await self.engine.run([work], self.done)
+
+            self._submit(_run_single())
+        else:
+            self.status_var.set("开始下载全部作品…")
+            # todo/done 就是界面这两个列表本身，下完会就地挪动
+            self._submit(self.engine.run(self.todo, self.done))
+
     def _download_all(self):
         if self.backend is None or self.downloading:
             return
         if not self.todo:
             messagebox.showinfo(APP_TITLE, "未下载这边是空的，没有要下的。")
             return
-        self.downloading = True
-        self.download_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.status_var.set("开始下载全部作品…")
-        self.engine = DownloadEngine(
-            self.backend.download_one,
-            self.backend.is_downloaded,
-            on_event=lambda event: self.msg.put(("engine", event)),
-        )
-        # 注意：todo/done 就是界面这两个列表本身，下完会就地挪动
-        self._submit(self.engine.run(self.todo, self.done))
+        self._start_engine(list(self.todo), single=False)
+
+    def _download_one(self, work: dict):
+        """单独下载这一条。"""
+        if self.backend is None:
+            messagebox.showwarning(APP_TITLE, "程序还没打开好，稍等一下再点。")
+            return
+        if self.downloading:
+            messagebox.showwarning(
+                APP_TITLE, "正在下载，等这一轮下完或先点停止下载。"
+            )
+            return
+        self._start_engine([work], single=True)
 
     def _stop(self):
         if self.engine is not None:
             self.engine.request_stop()
             self.status_var.set("正在停止…")
+
+    # ---------- 内容预览 ----------
+    def _open_preview(self, work: dict):
+        """预览窗口：大图+信息，图集能翻看，视频点播放用浏览器打开直链。
+
+        不在软件里内嵌播放器：Tkinter 内嵌视频要带一整套解码库，
+        老电脑又卡又容易崩。用浏览器播直链最稳，预览本身不堵界面
+        （图片都在后台线程下载，好了再贴上来）。
+        """
+        type_ = str(work.get("type") or "")
+        downloads = [
+            str(u) for u in (work.get("downloads") or [])
+            if str(u).startswith(("http://", "https://", "file://"))
+        ]
+        image_urls = [
+            u for u in downloads
+            if not u.split("?", 1)[0].lower().endswith(_VIDEO_EXTS)
+        ]
+        if type_ in ("图集", "实况") and image_urls:
+            pictures = image_urls
+        else:
+            pictures = _cover_candidates(work)
+        video_url = next(
+            (u for u in downloads
+             if u.split("?", 1)[0].lower().endswith(_VIDEO_EXTS)),
+            downloads[0] if (type_ == "视频" and downloads) else "",
+        )
+
+        window = ctk.CTkToplevel(self.root)
+        window.title("预览")
+        window.geometry("640x560")
+        window.minsize(520, 440)
+        window.transient(self.root)
+        token = id(window)
+        state = {"index": 0, "image": None}
+
+        image_label = ctk.CTkLabel(
+            window, text="正在打开图片…", font=(FONT, 13), text_color=SUB_TEXT,
+            width=580, height=320, corner_radius=8,
+            fg_color=_theme_pair("CTkFrame", "top_fg_color"),
+        )
+        image_label.pack(fill="both", expand=True, padx=16, pady=(14, 8))
+
+        ctk.CTkLabel(
+            window, text=_short(work.get("desc") or "（无标题）", 80),
+            font=(FONT, 13, "bold"), anchor="w", wraplength=600,
+            justify="left",
+        ).pack(fill="x", padx=16)
+        info = str(work.get("create_time") or "")
+        if type_:
+            info += f"    {type_}"
+        extra = extra_text(work)
+        if extra:
+            info += f"    {extra}"
+        if work.get("nickname"):
+            info += f"    {work['nickname']}"
+        ctk.CTkLabel(
+            window, text=info, font=(FONT, 11), text_color=SUB_TEXT, anchor="w",
+        ).pack(fill="x", padx=16, pady=(2, 0))
+
+        bar = ctk.CTkFrame(window, fg_color=_theme_pair("CTk", "fg_color"))
+        bar.pack(fill="x", padx=16, pady=12)
+        count_label = ctk.CTkLabel(
+            bar, text="", font=(FONT, 11), text_color=SUB_TEXT
+        )
+
+        def show_picture():
+            if not pictures:
+                image_label.configure(text="这个作品没有能预览的图片")
+                count_label.configure(text="")
+                return
+            index = state["index"] % len(pictures)
+            state["index"] = index
+            count_label.configure(
+                text=f"第 {index + 1} 张 / 共 {len(pictures)} 张"
+                if len(pictures) > 1 else ""
+            )
+            image_label.configure(text="正在打开图片…", image=None)
+            url = pictures[index]
+
+            def _done(pil, _index=index):
+                if state["index"] != _index:
+                    return  # 已经翻到别的图了，这张作废
+                if pil is None:
+                    image_label.configure(text="图片没打开出来，检查一下网络")
+                    return
+                # 按窗口大小等比缩放显示
+                pil = pil.copy()
+                pil.thumbnail((580, 320))
+                image = ctk.CTkImage(
+                    light_image=pil, dark_image=pil, size=pil.size
+                )
+                state["image"] = image
+                image_label.configure(image=image, text="")
+
+            self._preview_callbacks[token] = _done
+            threading.Thread(
+                target=lambda: self.msg.put(
+                    ("preview_image", (token, _fetch_image_pil(url)))
+                ),
+                daemon=True,
+            ).start()
+
+        if len(pictures) > 1:
+            prev_btn = _outline_button(
+                bar, "上一张",
+                lambda: (state.update(index=state["index"] - 1), show_picture()),
+                width=84,
+            )
+            prev_btn.pack(side="left")
+            next_btn = _outline_button(
+                bar, "下一张",
+                lambda: (state.update(index=state["index"] + 1), show_picture()),
+                width=84,
+            )
+            next_btn.pack(side="left", padx=(8, 0))
+            count_label.pack(side="left", padx=(12, 0))
+
+        _outline_button(bar, "关闭", window.destroy, width=84).pack(side="right")
+        work_id = str(work.get("id") or "")
+        if self.status.get(work_id) != STATUS_OK and work not in self.done:
+            dl_btn = _primary_button(
+                bar, "下载这条",
+                lambda w=work: self._download_one(w), width=110,
+            )
+            dl_btn.pack(side="right", padx=(0, 8))
+        if video_url:
+            play_btn = _primary_button(
+                bar, "播放视频",
+                lambda u=video_url: webbrowser.open(u), width=110,
+            )
+            play_btn.pack(side="right", padx=(0, 8))
+
+        def _on_preview_close():
+            self._preview_callbacks.pop(token, None)
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", _on_preview_close)
+        show_picture()
 
     # ---------- 设置 ----------
     def _open_settings(self):
@@ -1081,17 +1301,20 @@ class GuiApp:
 
     # ---------- 消息处理 ----------
     def _poll(self):
+        # 每 200ms 收一轮消息，一轮最多处理 30 条：
+        # 以前 100ms 一轮还整表重建列表，老电脑界面直接未响应。
+        # 现在下载状态只改对应那一行，整表刷新节流到最多 2 秒一次。
         try:
-            while True:
+            for _ in range(30):
                 kind, payload = self.msg.get_nowait()
                 self._handle(kind, payload)
         except queue.Empty:
             pass
-        if self.downloading:
-            self._anim_tick += 1
-            if self._anim_tick % 7 == 0 and self.view == "todo":
-                self._refresh_list()
-        self.root.after(100, self._poll)
+        if self._list_refresh_pending and (
+            time.monotonic() - self._last_list_refresh >= 2.0
+        ):
+            self._refresh_list()
+        self.root.after(200, self._poll)
 
     def _handle(self, kind: str, payload):
         if kind == "ready":
@@ -1128,40 +1351,72 @@ class GuiApp:
             self.status_var.set(f"没成：{payload}")
             messagebox.showwarning(APP_TITLE, str(payload))
         elif kind == "cover":
-            # 封面下好了：还在当前页就把灰块换成真图，翻页了就等下次刷到缓存
-            self._cover_pending.discard(payload)
-            if payload in self._cover_labels:
+            work_id, pil = payload
+            self._cover_pending.discard(work_id)
+            if pil is not None and work_id not in self._cover_images:
+                self._cover_images[work_id] = ctk.CTkImage(
+                    light_image=pil, dark_image=pil, size=(COVER_W, COVER_H)
+                )
+            self._show_cover(work_id)
+        elif kind == "preview_image":
+            token, pil = payload
+            callback = self._preview_callbacks.get(token)
+            if callback is not None:
                 try:
-                    cache_file = _cover_cache_file(payload)
-                except Exception:  # noqa: BLE001
-                    return
-                if self._load_cover_image(payload, cache_file):
-                    self._show_cover(payload)
-        elif kind == "cover_fail":
-            # 没下下来就一直用灰块占位，不报错、不重试
-            self._cover_pending.discard(payload)
+                    callback(pil)
+                except Exception:  # noqa: BLE001 - 预览窗已关就算了
+                    pass
         elif kind == "engine":
             self._handle_engine(payload)
 
+    def _update_row_status(self, work_id: str):
+        """只重画某一行右边（状态文字+按钮），不整表重建。"""
+        right = self._row_right.get(work_id)
+        work = self._row_work.get(work_id)
+        if right is None or work is None:
+            return
+        try:
+            if right.winfo_exists():
+                self._fill_row_right(
+                    right, work, self.status.get(work_id, "wait")
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
     def _handle_engine(self, event: dict):
         if event.get("event") == "status":
-            self.status[event["id"]] = event["status"]
+            work_id = event["id"]
+            self.status[work_id] = event["status"]
             self.status_var.set(
                 f"下载中… 已完成 {len(self.done)} 个 · 未下载 {len(self.todo)} 个"
             )
-            if self.view == "todo":
-                self._refresh_list()
-            else:
-                self._refresh_counts()
+            self._refresh_counts()
+            self._update_row_status(work_id)
+            if event["status"] == STATUS_OK and self.view == "todo":
+                # 下好的要从未下载列表挪走：整表刷新节流，
+                # 连续下完很多条时最多 2 秒刷一次，不堵界面
+                self._list_refresh_pending = True
         elif event.get("event") == "finished":
             summary = event["summary"]
             self.downloading = False
             self.download_button.configure(state="normal")
             self.stop_button.configure(state="disabled")
+            # 单独下载下好的：从未下载列表里拿掉（下载全部时引擎已就地挪好）
+            done_ids = {str(w.get("id") or "") for w in self.done}
+            self.todo = [
+                w for w in self.todo
+                if str(w.get("id") or "") not in done_ids
+            ]
             if summary["stopped"]:
                 text = (
                     f"已停止。下好的 {summary['ok']} 个在已完成那边，"
-                    f"没下完的 {summary['remaining']} 个还留在这边。"
+                    f"没下完的还留在这边。"
+                )
+            elif summary["ok"] + summary["fail"] == 1:
+                text = (
+                    "这一条下好了，已挪到已完成那边。"
+                    if summary["ok"]
+                    else "这一条没下下来，留在未下载这边，可以再点下载。"
                 )
             else:
                 text = (

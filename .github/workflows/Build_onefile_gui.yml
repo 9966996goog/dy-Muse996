@@ -22,10 +22,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      # 只装界面版真正用到的库。原来装整份 requirements.txt，
+      # 把命令行/Web 版的 fastapi、uvicorn、lxml、javascript、
+      # pyperclip、openpyxl 全打进了 exe，又大又慢。
       - name: 安装依赖项
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install aiofiles aiosqlite curl-cffi emoji pydantic rich
           pip install pyinstaller
           pip install customtkinter pillow
 
@@ -38,6 +41,17 @@ jobs:
           --add-data "locale;locale"
           --collect-all curl_cffi
           --collect-all customtkinter
+          --exclude-module fastapi
+          --exclude-module uvicorn
+          --exclude-module starlette
+          --exclude-module lxml
+          --exclude-module javascript
+          --exclude-module pyperclip
+          --exclude-module openpyxl
+          --exclude-module textual
+          --exclude-module src.cli_edition
+          --exclude-module src.tui_edition
+          --exclude-module src.testers
           --noconfirm
           gui_main.py
 

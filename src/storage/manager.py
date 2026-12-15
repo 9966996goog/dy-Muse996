@@ -4,7 +4,15 @@ from typing import TYPE_CHECKING
 from .csv import CSVLogger
 from .sqlite import SQLLogger
 from .text import BaseTextLogger
-from .xlsx import XLSXLogger
+# xlsx 导出是命令行版才用得上的功能，openpyxl 又大又慢，
+# 改成真选了 xlsx 格式时才导入，界面版打包不用带 openpyxl。
+
+
+def _xlsx_logger():
+    from .xlsx import XLSXLogger
+
+    return XLSXLogger
+
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -610,7 +618,7 @@ class RecordManager:
     }
     DataLogger = {
         "csv": CSVLogger,
-        "xlsx": XLSXLogger,
+        "xlsx": _xlsx_logger,
         "sql": SQLLogger,
         # "mysql": BaseTextLogger,
     }
@@ -637,6 +645,8 @@ class RecordManager:
             if blank
             else self.DataLogger.get(parameter.storage_format, BaseTextLogger)
         )
+        if logger is _xlsx_logger:
+            logger = _xlsx_logger()
         return root, params, logger
 
     @staticmethod

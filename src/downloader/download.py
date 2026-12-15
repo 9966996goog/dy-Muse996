@@ -58,7 +58,9 @@ class Downloader:
         "audio/mpeg": "mp3",
         "application/octet-stream": "mp4",
     }
-    WRITE_BUFFER_SIZE = 1024 * 1024 * 100
+    # 原来是 100MB：攒满才写盘，几个文件同时下就能吃掉几百 MB 内存，
+    # 老电脑（4GB）会换页卡死。改成 4MB，写盘次数略多但内存稳得多。
+    WRITE_BUFFER_SIZE = 1024 * 1024 * 4
 
     def __init__(
         self,

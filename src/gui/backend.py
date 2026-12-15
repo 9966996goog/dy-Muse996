@@ -38,7 +38,9 @@ class GuiBackend:
         await app.__aenter__()
         app.check_config()
         await app.check_settings(False)
-        return cls(app, TikTok(app.parameter, app.database))
+        # server_mode=True：关掉命令行版的 rich 进度条渲染（窗口版没控制台，
+        # 那套实时刷屏在老电脑上会把界面拖卡），进度改由界面自己显示
+        return cls(app, TikTok(app.parameter, app.database, server_mode=True))
 
     async def close(self) -> None:
         await self.app.__aexit__(None, None, None)
@@ -53,7 +55,7 @@ class GuiBackend:
         data.update(updates)
         self.app.settings.update(data)
         await self.app.check_settings()
-        self.tik = TikTok(self.app.parameter, self.app.database)
+        self.tik = TikTok(self.app.parameter, self.app.database, server_mode=True)
 
     # ---------- 加载作品 ----------
     async def load_works(self, url: str) -> list[dict]:

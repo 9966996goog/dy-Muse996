@@ -1,8 +1,6 @@
 from re import compile
 from typing import TYPE_CHECKING
 
-from pyperclip import paste
-
 from ..tools import cookie_str_to_dict
 from ..translation import _
 
@@ -36,7 +34,14 @@ class Cookie:
     ) -> bool:
         """提取 Cookie 并写入配置文件"""
         if not cookie:
-            cookie: str = paste()
+            # pyperclip 是命令行版读剪贴板用的，界面版不带这个库，
+            # 真走到这里才导入，没有就当剪贴板是空的
+            try:
+                from pyperclip import paste
+
+                cookie = paste()
+            except Exception:
+                cookie = ""
 
         if not self.validate_cookie_minimal(cookie):
             self.console.warning(_("当前内容不是有效的 Cookie 内容！"))
