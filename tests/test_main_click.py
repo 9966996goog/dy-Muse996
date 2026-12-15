@@ -25,7 +25,7 @@ from src.application.main_click import (
 class FakeLinks:
     async def run(self, url, type_="detail"):
         if type_ == "user":
-            return ["sec123"] if "user" in url else []
+            return ["sec123"] if ("user" in url or "v.douyin.com" in url) else []
         if type_ == "mix":
             return (True, ["mix456"]) if "mix" in url else (None, [])
         if type_ == "live":
@@ -630,5 +630,72 @@ def test_saved_one_download_only_selected_and_all(monkeypatch):
             ),
         )
         assert any("不在保存列表" in line for line in logs)
+    finally:
+        core.shutdown()
+
+
+def test_paste_account_download_auto_saves_account(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        assert core.list_saved_accounts() == []
+
+        # 合集下载不往账号列表里存
+        submit_and_wait(
+            core, "合集", lambda: core.job_mix_link("https://douyin.com/mix/y")
+        )
+        assert core.list_saved_accounts() == []
+
+        # 无效链接认不出账号：不自动保存，也不下载
+        submit_and_wait(
+            core, "账号", lambda: core.job_account_link("https://example.com/nope")
+        )
+        assert core.list_saved_accounts() == []
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert not any(c[0] == "account_handle" for c in all_calls)
+
+        # 整段分享文字粘贴下载：自动保存，格式跟原版一致
+        drain_logs(core)
+        logs = submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "看看【甲主播】 https://www.douyin.com/user/MS4wAAA 好看"
+            ),
+        )
+        assert app.settings.data["accounts_urls"] == [
+            {
+                "mark": "",
+                "url": "https://www.douyin.com/user/MS4wAAA",
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": True,
+            }
+        ]
+        assert any("已自动保存" in line for line in logs + drain_logs(core))
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert ("account_handle", ["sec123"], False) in all_calls
+
+        # 同一个主播再下一次（带参数）：不重复存，日志一句说明
+        drain_logs(core)
+        logs = submit_and_wait(
+            core, "账号",
+            lambda: core.job_account_link(
+                "https://www.douyin.com/user/MS4wAAA?from_tab=1"
+            ),
+        )
+        assert len(app.settings.data["accounts_urls"]) == 1
+        assert any(
+            "已经在保存列表里" in line for line in logs + drain_logs(core)
+        )
+
+        # 自动保存的账号能在保存页点选删掉
+        submit_and_wait(
+            core, "删除保存的账号",
+            lambda: core.job_delete_saved_account(
+                "https://www.douyin.com/user/MS4wAAA"
+            ),
+        )
+        assert core.list_saved_accounts() == []
     finally:
         core.shutdown()

@@ -337,8 +337,18 @@ class ClickCore:
             return
         links = await self.engine.links.run(url, "user")
         if not links:
+            # 链接认不出是账号主页：不自动保存，免得污染列表
             self.log(f"{url} 提取账号 sec_user_id 失败")
             return
+        # 认出是账号主页就自动存进保存账号列表，再开始下载；
+        # 下载失败也保留，之后能在保存页一键重试或删掉。
+        # 自动保存出问题不挡这次下载。
+        try:
+            await self._auto_save_account(text, links)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.log("自动保存账号失败，不影响这次下载。")
         await self.engine._TikTok__account_detail_handle(links, False)
 
     async def job_account_saved(self) -> None:
@@ -415,6 +425,26 @@ class ClickCore:
         if not url:
             self.log("没认出链接。把主播主页链接粘贴进来，再点「保存账号」。")
             return
+        await self._store_saved_account(url, mark=mark)
+
+    async def _auto_save_account(self, text: str, links: list) -> None:
+        """粘贴主页链接下载时自动保存这个主播。
+
+        存粘贴里认出的链接；整段分享文字/短链认不出主页
+        链接时，用已提取的账号 ID 拼主页链接存，这样同一个
+        主播不管用哪种链接下，都能去重成一份。
+        """
+        url = extract_account_url(text)
+        if "/user/" not in url:
+            sec_user_id = str(links[0]).strip() if links else ""
+            if not sec_user_id:
+                return
+            url = f"https://www.douyin.com/user/{sec_user_id}"
+        await self._store_saved_account(url, auto=True)
+
+    async def _store_saved_account(
+        self, url: str, mark: str = "", auto: bool = False
+    ) -> None:
         data = self.app.settings.read()
         accounts = [
             item
@@ -424,11 +454,14 @@ class ClickCore:
         key = _account_key(url)
         for item in accounts:
             if _account_key(str(item.get("url") or "")) == key:
-                name = str(item.get("mark") or "").strip()
-                self.log(
-                    f"这个账号已经保存过了{f'（备注：{name}）' if name else ''}，"
-                    "不用重复保存。"
-                )
+                if auto:
+                    self.log("这个主播已经在保存列表里了，不用重复保存。")
+                else:
+                    name = str(item.get("mark") or "").strip()
+                    self.log(
+                        f"这个账号已经保存过了{f'（备注：{name}）' if name else ''}，"
+                        "不用重复保存。"
+                    )
                 return
         accounts.append(
             {
@@ -444,6 +477,12 @@ class ClickCore:
         self.app.settings.update(data)
         await self._refresh_engine()
         self._emit("saved_accounts", self.list_saved_accounts())
+        if auto:
+            self.log(
+                "已自动保存这个主播到保存账号列表，以后能一键更新；"
+                "不想要了去「保存账号」页点选删掉。"
+            )
+            return
         name = (mark or "").strip()
         self.log(
             f"已保存账号{f'「{name}」' if name else ''}，现在共保存了 "
@@ -757,7 +796,7 @@ FUNCTIONS = (
 )
 
 _LINK_HINT = {
-    "account": "把账号主页链接粘贴到这里（整段分享文字也可以）",
+    "account": "把账号主页链接粘贴到这里（整段分享文字也可以），点开始下载并自动保存这个主播",
     "live": "把直播链接粘贴到这里（整段分享文字也可以）",
     "mix": "把合集或作品链接粘贴到这里（整段分享文字也可以）",
 }
@@ -1063,8 +1102,9 @@ def run_click(core: ClickCore | None = None) -> None:
     notebook.add(page_saved, text="保存账号")
     ttk.Label(
         page_saved,
-        text="把常看的主播存下来。点选一个主播可以只下载他，"
-        "也可以点「下载全部主播」挨个更新全部，下过的自动跳过。",
+        text="粘贴主页链接下载过的主播会自动存到这里，也可以手动保存。"
+        "点选一个主播可以只下载他，也可以点「下载全部主播」挨个更新全部，"
+        "下过的自动跳过；不想要的点选后删掉。",
         style="Sub.TLabel",
         wraplength=700,
     ).pack(anchor="w", padx=12, pady=(12, 6))
