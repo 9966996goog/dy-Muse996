@@ -117,6 +117,8 @@ class ClickCore:
         self._job_task = None
         self._job_title = ""
         self._stop_requested = threading.Event()
+        self._job_finished = threading.Event()
+        self._job_finished.set()
         self._shutdown = threading.Event()
         self.ready = False
 
@@ -248,9 +250,10 @@ class ClickCore:
     def submit(self, title: str, coro_factory, quiet: bool = False) -> tuple[bool, str]:
         if not self.ready:
             return False, "程序还在准备，稍等一下再点。"
-        if self._job_task and not self._job_task.done():
+        if self._job_task and not self._job_finished.is_set():
             return False, "已有任务正在进行，等它完成或先点「停止」。"
         self._stop_requested.clear()
+        self._job_finished.clear()
         self._job_title = title
 
         async def runner():
@@ -274,6 +277,7 @@ class ClickCore:
                     self._build_engine()
                 except Exception:
                     pass
+                self._job_finished.set()
                 if not quiet:
                     self._emit("job", (False, title))
                 self._emit("ready", self.status())
@@ -290,7 +294,7 @@ class ClickCore:
 
     @property
     def running(self) -> bool:
-        return bool(self._job_task and not self._job_task.done())
+        return bool(self._job_task and not self._job_finished.is_set())
 
     # ---------- 账号作品 ----------
 
