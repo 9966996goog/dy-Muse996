@@ -130,5 +130,14 @@ class GuiBackend:
             user_name=str(work.get("nickname") or self.author_name or ""),
         )
 
+    def downloaded_bytes(self) -> int:
+        return int(getattr(self.tik.downloader, "bytes_downloaded", 0) or 0)
+
+    def reset_downloaded_bytes(self) -> None:
+        try:
+            self.tik.downloader.bytes_downloaded = 0
+        except Exception:
+            pass
+
     async def is_downloaded(self, work: dict) -> bool:
         return await self.tik.downloader.is_downloaded(str(work.get("id") or ""))

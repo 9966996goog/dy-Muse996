@@ -118,6 +118,7 @@ class Downloader:
         self.ffmpeg: "FFMPEG" = params.ffmpeg
         self.cache: Path = params.cache
         self.truncate: int = params.truncate
+        self.bytes_downloaded: int = 0  # 界面算真速度用
         self.general_progress_object: Callable[..., Progress | FakeProgress] = (
             self.init_general_progress(
                 server_mode,
@@ -1001,6 +1002,7 @@ class Downloader:
                     if len(buffer) >= self.WRITE_BUFFER_SIZE:
                         await f.write(bytes(buffer))
                         buffer.clear()
+                    self.bytes_downloaded += len(chunk)
                     progress.update(task_id, advance=len(chunk))
                 if buffer:
                     await f.write(bytes(buffer))

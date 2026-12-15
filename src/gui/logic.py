@@ -94,16 +94,21 @@ def split_by_ids(
     return todo, done
 
 
+async def _false() -> bool:
+    return False
+
+
 async def split_works(
     works: list[dict],
     has_id: Callable[[str], Awaitable[bool]],
 ) -> tuple[list[dict], list[dict]]:
     """加载时分流：逐个查 has_id（DownloadRecorder.has_id），已下载直接进已完成。"""
-    downloaded = set()
-    for work in works:
-        work_id = str(work.get("id") or "")
-        if work_id and await has_id(work_id):
-            downloaded.add(work_id)
+    ids = [str(work.get("id") or "") for work in works]
+    # 并发查已下载记录：几百个作品逐个查数据库要等半天，一起查快得多
+    results = await asyncio.gather(
+        *(has_id(work_id) if work_id else _false() for work_id in ids)
+    )
+    downloaded = {i for i, hit in zip(ids, results) if i and hit}
     return split_by_ids(sort_works(works), downloaded)
 
 
