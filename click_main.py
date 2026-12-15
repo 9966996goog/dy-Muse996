@@ -39,5 +39,38 @@ def main() -> None:
     run_click()
 
 
+def _report_crash(error: BaseException) -> None:
+    # 窗口版没有命令窗口，出错时把原因写到 exe 旁边的文件里，
+    # 并弹一个提示框，避免双击没反应又不知道为什么
+    import traceback
+
+    text = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    try:
+        base = (
+            Path(sys.executable).resolve().parent
+            if getattr(sys, "frozen", False)
+            else Path.cwd()
+        )
+        (base / "抖音下载器-出错日志.txt").write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "程序出错了，原因写在 exe 旁边的「抖音下载器-出错日志.txt」里。",
+            "抖音下载器 v5.8.1003 点击版",
+            0x10,
+        )
+    except Exception:
+        print(text)
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as error:  # noqa: BLE001 - 窗口版要留出错原因
+        _report_crash(error)

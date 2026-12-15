@@ -55,6 +55,20 @@ jobs:
           $head = [System.IO.File]::ReadAllBytes($exe.FullName)[0..1]
           if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) { throw "不是 PE 文件" }
 
+      - name: 冒烟测试双击能打开
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "dist/抖音下载器-v1003点击版.exe" -PassThru
+          Start-Sleep -Seconds 12
+          if ($proc.HasExited) {
+            $log = "dist/抖音下载器-出错日志.txt"
+            if (Test-Path $log) { Get-Content $log }
+            throw "exe 启动后自己退出了，退出码 $($proc.ExitCode)"
+          }
+          if (-not (Test-Path "dist/Volume")) { throw "exe 旁边没有生成 Volume 文件夹" }
+          Write-Host "exe 正常打开，Volume 已生成在 exe 旁边"
+          Stop-Process -Id $proc.Id -Force
+
       - name: 上传 exe
         uses: actions/upload-artifact@v4
         with:
