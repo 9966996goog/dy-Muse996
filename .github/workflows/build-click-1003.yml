@@ -26,7 +26,7 @@ jobs:
           pip install -r requirements.txt pyinstaller pytest
 
       - name: 跑界面逻辑测试
-        run: python -m pytest tests/test_main_click.py -q
+        run: python -m pytest tests/test_main_click.py tests/test_app_paths.py -q
 
       - name: 打包单文件 exe
         shell: pwsh
@@ -58,6 +58,11 @@ jobs:
       - name: 冒烟测试双击能打开
         shell: pwsh
         run: |
+          $desktopHome = Join-Path ([Environment]::GetFolderPath("Desktop")) "抖音下载器"
+          if (Test-Path $desktopHome) { Remove-Item $desktopHome -Recurse -Force }
+          # 预置点击版旧版在 exe 旁边生成的 Volume，带 Cookie
+          New-Item -ItemType Directory -Force "dist/Volume" | Out-Null
+          '{"cookie": "smoke_cookie=1", "root": ""}' | Set-Content "dist/Volume/settings.json" -Encoding UTF8
           $proc = Start-Process -FilePath "dist/抖音下载器-v1003点击版.exe" -PassThru
           Start-Sleep -Seconds 12
           if ($proc.HasExited) {
@@ -65,7 +70,11 @@ jobs:
             if (Test-Path $log) { Get-Content $log }
             throw "exe 启动后自己退出了，退出码 $($proc.ExitCode)"
           }
-          if (-not (Test-Path "dist/Volume")) { throw "exe 旁边没有生成 Volume 文件夹" }
+          if (Test-Path "dist/Volume") { throw "exe 旁边不该再有 Volume" }
+          $volume = Join-Path $desktopHome "Volume"
+          if (-not (Test-Path $volume)) { throw "桌面「抖音下载器」里没有 Volume" }
+          $settings = Get-Content (Join-Path $volume "settings.json") -Raw
+          if ($settings -notmatch "smoke_cookie=1") { throw "旧 Volume 的 Cookie 没迁到桌面文件夹" }
           Add-Type @"
           using System;
           using System.Collections.Generic;
@@ -98,7 +107,7 @@ jobs:
           Write-Host "窗口标题: $($titles -join ' | ')"
           if ($titles | Where-Object { $_ -match "免责" }) { throw "启动时弹了免责声明" }
           if (-not ($titles | Where-Object { $_ -match "抖音下载器 v5.8.1003 点击版" })) { throw "没看到主窗口" }
-          Write-Host "exe 正常打开，Volume 已生成在 exe 旁边，没弹免责声明"
+          Write-Host "exe 正常打开，共用桌面「抖音下载器」文件夹，旧 Cookie 已迁移，没弹免责声明"
           Stop-Process -Id $proc.Id -Force
 
       - name: 上传 exe

@@ -1,13 +1,10 @@
-import sys
-from pathlib import Path
+from ..app_paths import app_home
 
-ROOT = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent.parent.parent
-)
+# 跟主聊天版共用桌面「抖音下载器」文件夹：Volume（设置含
+# Cookie、下载记录、默认下载）都在里面，exe 放哪都用这一套
+ROOT = app_home()
 VOLUME = ROOT.joinpath("Volume")
-VOLUME.mkdir(exist_ok=True)
+VOLUME.mkdir(parents=True, exist_ok=True)
 VERSION_MAJOR = 5
 VERSION_MINOR = 8
 VERSION_BETA = False

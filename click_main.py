@@ -2,8 +2,8 @@
 """抖音下载器 v5.8.1003 点击版入口：双击打开窗口，鼠标操作。
 
 下载逻辑与原版命令版完全相同（见 src/application/main_click.py
-说明）；Volume 仍在 exe 旁边，放进原命令版文件夹即可沿用
-Cookie、下载记录和设置。
+说明）；文件跟主聊天版共用桌面「抖音下载器」文件夹，exe 放哪
+都用同一套 Cookie、下载记录、设置和下载目录。
 """
 
 import sys
@@ -13,7 +13,7 @@ from pathlib import Path
 def _fix_frozen_locale() -> None:
     # PyInstaller 单文件把 locale 打包在临时目录里，而原版翻译
     # 模块按 exe 所在目录找 locale；指回打包目录，切换语言的
-    # 日志翻译才能找到。Volume 的位置不受影响，仍在 exe 旁边。
+    # 日志翻译才能找到。Volume 在桌面「抖音下载器」文件夹里。
     meipass = getattr(sys, "_MEIPASS", None)
     if not meipass:
         return

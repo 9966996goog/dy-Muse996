@@ -11,9 +11,10 @@
 文字输出原样显示在日志区（引擎以 server_mode=True 构造，关掉的
 只是富文本进度条的绘制，下载本身走同一条代码路径）。
 
-文件位置与原版一致：Volume 在 exe 旁边（src/custom/internal.py
-的原版行为），把点击版 exe 放进原来命令版的文件夹，Cookie、
-下载记录、设置全部沿用。
+文件跟主聊天版共用桌面「抖音下载器」文件夹（src/app_paths.py）：
+exe 放哪都用同一套 Cookie、下载记录、设置和下载目录，不在
+exe 旁边另建 Volume；旧版在 exe 旁边生成的 Volume 会自动
+搬/合并过去，不覆盖桌面已有的。
 """
 
 import asyncio

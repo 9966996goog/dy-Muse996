@@ -1,13 +1,10 @@
-import sys
 from gettext import translation
 from locale import getlocale
 from pathlib import Path
 
-ROOT = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent.parent.parent
-)
+from ..app_paths import app_home
+
+ROOT = app_home()
 
 
 class TranslationManager:
