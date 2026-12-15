@@ -1,4 +1,5 @@
-from time import time
+from asyncio import sleep
+from time import monotonic, time
 from typing import TYPE_CHECKING, Callable, Coroutine, Type, Union
 
 from curl_cffi.requests import AsyncSession, get, post
@@ -9,7 +10,7 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 
-from ..custom import PROGRESS, wait
+from ..custom import PROGRESS, get_wait_time
 from ..tools import (
     DownloaderError,
     FakeProgress,
@@ -68,6 +69,13 @@ class API:
         "msToken": "",
     }
     progress_object: Callable
+    # 数据接口请求间隔：原版在每次响应回来后随机等一段时间
+    # （平均约 6 秒）再返回，导致每页数据明明已经拿到，却要
+    # 等完才显示、最后一页等完才开始下载。改成下一次请求前
+    # 再等够同样的间隔：请求之间的间隔不变（防风控不放松），
+    # 但已拿到的数据立刻显示，最后一页后立刻开始下载。
+    _last_data_response_at = 0.0
+    _next_data_delay = 0.0
 
     def __init__(
         self,
@@ -282,6 +290,20 @@ class API:
     def set_referer(self, url: str = None) -> None:
         self.headers["Referer"] = url or self.referer
 
+    @classmethod
+    async def _pace_before_data_request(cls) -> None:
+        if cls._last_data_response_at and cls._next_data_delay:
+            remaining = (
+                cls._last_data_response_at + cls._next_data_delay - monotonic()
+            )
+            if remaining > 0:
+                await sleep(remaining)
+
+    @classmethod
+    def _mark_data_response(cls) -> None:
+        cls._last_data_response_at = monotonic()
+        cls._next_data_delay = get_wait_time()
+
     async def request_data(
         self,
         url: str,
@@ -298,43 +320,47 @@ class API:
             data,
             method,
         )
-        match (method, bool(self.proxy)):
-            case ("GET", False):
-                return await self.request_data_get(
-                    url,
-                    params,
-                    headers or self.headers,
-                    finished=finished,
-                    **kwargs,
-                )
-            case ("GET", True):
-                return await self.request_data_get_proxy(
-                    url,
-                    params,
-                    headers or self.headers,
-                    finished=finished,
-                    **kwargs,
-                )
-            case ("POST", False):
-                return await self.request_data_post(
-                    url,
-                    params,
-                    data,
-                    headers or self.headers,
-                    finished=finished,
-                    **kwargs,
-                )
-            case ("POST", True):
-                return await self.request_data_post_proxy(
-                    url,
-                    params,
-                    data,
-                    headers or self.headers,
-                    finished=finished,
-                    **kwargs,
-                )
-            case _:
-                raise DownloaderError
+        await self._pace_before_data_request()
+        try:
+            match (method, bool(self.proxy)):
+                case ("GET", False):
+                    return await self.request_data_get(
+                        url,
+                        params,
+                        headers or self.headers,
+                        finished=finished,
+                        **kwargs,
+                    )
+                case ("GET", True):
+                    return await self.request_data_get_proxy(
+                        url,
+                        params,
+                        headers or self.headers,
+                        finished=finished,
+                        **kwargs,
+                    )
+                case ("POST", False):
+                    return await self.request_data_post(
+                        url,
+                        params,
+                        data,
+                        headers or self.headers,
+                        finished=finished,
+                        **kwargs,
+                    )
+                case ("POST", True):
+                    return await self.request_data_post_proxy(
+                        url,
+                        params,
+                        data,
+                        headers or self.headers,
+                        finished=finished,
+                        **kwargs,
+                    )
+                case _:
+                    raise DownloaderError
+        finally:
+            self._mark_data_response()
 
     @Retry.retry
     @capture_error_request
@@ -441,7 +467,8 @@ class API:
         # 记录请求体数据会导致日志文件体积过大，仅在必要时记录
         # self.log.info(f"Response Content: {response.content}", False)
         response.raise_for_status()
-        await wait()
+        # 不在这里等：等待挪到下一次数据请求之前（见
+        # _pace_before_data_request），数据先立刻返回显示
         # if response.status_code != 200:
         #     self.log.error(f"请求 {url} 失败，响应码 {response.status_code}")
         #     return

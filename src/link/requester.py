@@ -38,7 +38,10 @@ class Requester:
         if not urls:
             return ""
         result = []
-        for i in urls:
+        for index, i in enumerate(urls):
+            # 等待只放在两个请求之间，最后一个请求后不再白等
+            if index:
+                await wait()
             result.append(
                 await self.request_url(
                     u := i.group(),
@@ -46,7 +49,6 @@ class Requester:
                 )
                 or u
             )
-            await wait()
         return " ".join(i for i in result if i)
 
     @Retry.retry

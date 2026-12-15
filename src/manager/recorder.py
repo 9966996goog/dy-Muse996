@@ -152,6 +152,24 @@ class DownloadRecorder:
             )
         return 0
 
+    async def missing_file_state(self, id_: str, file_name: str):
+        if not (self.switch and id_ and file_name):
+            return None
+        return await self.database.read_missing_file(id_, file_name)
+
+    async def note_missing_file(
+        self, id_: str, file_name: str, expire_seconds: int
+    ) -> int:
+        if not (self.switch and id_ and file_name):
+            return 1
+        return await self.database.note_missing_file(
+            id_, file_name, expire_seconds
+        )
+
+    async def clear_missing_file(self, id_: str, file_name: str):
+        if self.switch and id_ and file_name:
+            await self.database.clear_missing_file(id_, file_name)
+
     async def delete_id(self, id_: str) -> None:
         if self.switch and id_:
             await self.database.delete_download_data(id_)
@@ -161,7 +179,7 @@ class DownloadRecorder:
             await self.database.delete_all_download_data()
         else:
             ids = self.__extract_ids(ids)
-            await self.database.delete_download_data(ids)
+            await self.database.delete_download_data(ids, clear_missing=True)
 
     def __extract_ids(self, ids: str) -> list[str]:
         ids = ids.split()

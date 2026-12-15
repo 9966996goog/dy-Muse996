@@ -1,5 +1,6 @@
 from .function import (
     wait,
+    get_wait_time,
     failure_handling,
     condition_filter,
     suspend,

@@ -58,7 +58,13 @@ class Downloader:
         "audio/mpeg": "mp3",
         "application/octet-stream": "mp4",
     }
-    WRITE_BUFFER_SIZE = 1024 * 1024 * 100
+    # 写盘缓冲：原版 100MB，4 条同时下时老电脑内存吃紧；
+    # 4MB 写盘次数仍然很少，内存占用小得多
+    WRITE_BUFFER_SIZE = 1024 * 1024 * 4
+    # 404 文件记住多久：连续两次更新都 404 后，30 天内直接
+    # 跳过不再重试；过期后再试一次，文件恢复了还能补下
+    MISSING_FILE_EXPIRE = 30 * 24 * 60 * 60
+    MISSING_FILE_SKIP_AFTER = 2
 
     def __init__(
         self,
@@ -104,6 +110,10 @@ class Downloader:
         # 当前这批作品是从哪个功能下载的（如“账号作品”“收藏作品”），
         # 写下载记录时一并记下；由调用方在开下载前设置，默认空
         self.record_source: str = ""
+        # 本批遇到 404 的文件 / 已记住直接跳过的文件：
+        # (作品ID, 文件名)，供整批结束时汇总说明
+        self.missing_404_files: set = set()
+        self.suppressed_missing_files: set = set()
         self.dynamic_cover: bool = params.dynamic_cover
         self.static_cover: bool = params.static_cover
         # self.cookie = params.cookie
@@ -344,6 +354,8 @@ class Downloader:
         # 本批被平台以 403 拒绝的作品（多半是仅朋友可见等权限限制）：
         # 最后写记录时单独提示，和普通“没下完”区分开
         self.forbidden_works = set()
+        self.missing_404_files = set()
+        self.suppressed_missing_files = set()
         # 作品 ID →（作者 UID，作者昵称）：下载完成后写记录时顺带记下，
         # 这样主菜单「删除作者下载记录」才能按作者汇总、按作者删除。
         # 旧版本下载的作品记录里没有作者信息，不会出现在作者列表里。
@@ -529,7 +541,30 @@ class Downloader:
                 )
             else:
                 await self.recorder.delete_id(work_id)
-                if work_id in getattr(self, "forbidden_works", set()):
+                missing_paths = [
+                    i for i in paths if not self.file_exists_any_suffix(i)
+                ]
+                known_missing = getattr(self, "missing_404_files", set()) | getattr(
+                    self, "suppressed_missing_files", set()
+                )
+                only_known_missing = bool(missing_paths) and all(
+                    (work_id, i.name) in known_missing for i in missing_paths
+                )
+                if only_known_missing:
+                    # 缺的只有服务器上已不存在的文件：其他文件都
+                    # 处理完了，不再报“未全部下载完成”吓用户；
+                    # 已记住直接跳过的连这句也不重复报
+                    if not all(
+                        (work_id, i.name)
+                        in getattr(self, "suppressed_missing_files", set())
+                        for i in missing_paths
+                    ):
+                        self.log.info(
+                            _(
+                                "作品 {id} 有文件在服务器上已经不存在，其他文件已处理完，先跳过这个文件"
+                            ).format(id=work_id)
+                        )
+                elif work_id in getattr(self, "forbidden_works", set()):
                     self.log.info(
                         _(
                             "作品 {id} 被平台拒绝下载（403），可能是仅朋友可见等权限限制，无法下载"
@@ -937,6 +972,25 @@ class Downloader:
         semaphore: Semaphore = None,
     ) -> bool | None:
         async with semaphore or self.semaphore:
+            # 连续两次更新都 404 的文件，30 天内直接跳过：
+            # 不再联网重试，也不再逐条报未完成；过期后再试
+            recorder = getattr(self, "recorder", None)
+            if recorder is not None and hasattr(recorder, "missing_file_state"):
+                try:
+                    state = await recorder.missing_file_state(id_, actual.name)
+                except Exception:
+                    state = None
+                if (
+                    state
+                    and state.get("count", 0) >= self.MISSING_FILE_SKIP_AFTER
+                    and time() - state.get("last_seen", 0)
+                    <= self.MISSING_FILE_EXPIRE
+                ):
+                    if not hasattr(self, "suppressed_missing_files"):
+                        self.suppressed_missing_files = set()
+                    self.suppressed_missing_files.add((id_, actual.name))
+                    self._no_more_retry = True
+                    return False
             client = self.client_tiktok if tiktok else self.client
             headers = self.__adapter_headers(
                 headers,
@@ -978,7 +1032,7 @@ class Downloader:
                     show,
                 ):
                     case 1:
-                        return await self.download_file(
+                        result = await self.download_file(
                             temp,
                             actual.with_suffix(
                                 f".{suffix}",
@@ -991,6 +1045,11 @@ class Downloader:
                             count,
                             progress,
                         )
+                        if result and recorder is not None and hasattr(
+                            recorder, "clear_missing_file"
+                        ):
+                            await recorder.clear_missing_file(id_, actual.name)
+                        return result
                     case 0:
                         return True
                     case -1:
@@ -1008,12 +1067,34 @@ class Downloader:
                     # 这个文件；作品不记入下载记录，下次下载时
                     # 还会再试（地址可能已经刷新）
                     self._no_more_retry = True
-                    self.console.warning(
-                        _(
-                            "{show} 这个文件在服务器上已经不存在了"
-                            "（404），先跳过，下次下载会再试。"
-                        ).format(show=show)
-                    )
+                    if not hasattr(self, "missing_404_files"):
+                        self.missing_404_files = set()
+                    self.missing_404_files.add((id_, actual.name))
+                    seen_count = 1
+                    if recorder is not None and hasattr(
+                        recorder, "note_missing_file"
+                    ):
+                        try:
+                            seen_count = await recorder.note_missing_file(
+                                id_, actual.name, self.MISSING_FILE_EXPIRE
+                            )
+                        except Exception:
+                            seen_count = 1
+                    if seen_count >= self.MISSING_FILE_SKIP_AFTER:
+                        self.console.warning(
+                            _(
+                                "{show} 这个文件在服务器上已经不存在了"
+                                "（404），连续两次更新都这样，以后先自动"
+                                "跳过，30 天后再试。"
+                            ).format(show=show)
+                        )
+                    else:
+                        self.console.warning(
+                            _(
+                                "{show} 这个文件在服务器上已经不存在了"
+                                "（404），先跳过，下次下载会再试。"
+                            ).format(show=show)
+                        )
                     return False
                 self.log.warning(
                     _("响应码异常: {error_repr}").format(error_repr=repr(e))
@@ -1292,36 +1373,29 @@ class Downloader:
         self.log.info(_("{file_name} 文件已删除").format(file_name=path.name))
 
     def statistics_count(self, count: SimpleNamespace):
-        self.log.info(
-            _("下载视频作品 {downloaded_video_count} 个").format(
-                downloaded_video_count=len(count.downloaded_video)
-            ),
-        )
-        self.log.info(
-            _("跳过视频作品 {skipped_count} 个").format(
-                skipped_count=len(count.skipped_video)
-            )
-        )
-        self.log.info(
-            _("下载图集作品 {downloaded_image_count} 个").format(
-                downloaded_image_count=len(count.downloaded_image)
-            ),
-        )
-        self.log.info(
-            _("跳过图集作品 {skipped_count} 个").format(
-                skipped_count=len(count.skipped_image)
-            )
-        )
-        self.log.info(
-            _("下载实况作品 {downloaded_image_count} 个").format(
-                downloaded_image_count=len(count.downloaded_live)
-            ),
-        )
-        self.log.info(
-            _("跳过实况作品 {skipped_count} 个").format(
-                skipped_count=len(count.skipped_live)
-            )
-        )
+        # 一句汇总说清，不再六行里一半是 0 刷屏
+        downloaded = []
+        for label, value in (
+            (_("视频"), len(count.downloaded_video)),
+            (_("图集"), len(count.downloaded_image)),
+            (_("实况"), len(count.downloaded_live)),
+        ):
+            if value:
+                downloaded.append(f"{label} {value} 个")
+        skipped = []
+        for label, value in (
+            (_("视频"), len(count.skipped_video)),
+            (_("图集"), len(count.skipped_image)),
+            (_("实况"), len(count.skipped_live)),
+        ):
+            if value:
+                skipped.append(f"{label} {value} 个")
+        parts = []
+        if downloaded:
+            parts.append(_("新下载：") + "、".join(downloaded))
+        if skipped:
+            parts.append(_("跳过已下载：") + "、".join(skipped))
+        self.log.info("；".join(parts) if parts else _("没有需要下载的作品"))
 
     def _record_response(
         self,

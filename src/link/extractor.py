@@ -68,6 +68,18 @@ class Extractor:
         type_="detail",
         proxy: str = None,
     ) -> Union[list[str], tuple[bool, list[str]], str]:
+        # 标准链接（douyin.com/user/... 这类）本地就能认出 ID，
+        # 不必再联网请求一次主页、还要等随机延迟。保存账号里
+        # 存的都是这种链接，下载全部时每个账号都能省一次请求
+        # 和一段等待。只有短链/分享链认不出时才走原来的联网
+        # 解析。文本里混有短链时也不走捷径，免得漏掉短链那个。
+        if type_ in {"detail", "user", "mix", "live"} and not any(
+            marker in (text or "")
+            for marker in ("v.douyin.com", "iesdouyin.com", "webcast.amemv.com")
+        ):
+            local = self._local_result(text, type_)
+            if local:
+                return local
         text = await self.requester.run(
             text,
             proxy,
@@ -84,6 +96,23 @@ class Extractor:
             case "":
                 return text
         raise ValueError
+
+    def _local_result(self, text: str, type_: str):
+        """不联网、只靠链接本身认 ID；认不出返回空，交给联网解析。"""
+        match type_:
+            case "user":
+                return self.user(text)
+            case "detail":
+                return self.detail(text)
+            case "mix":
+                result = self.mix(text)
+                return result if result[1] else None
+            case "live":
+                # 直播分享链要联网读页面，这里只认标准直播链接
+                return self.extract_info(self.live_link, text, 1) or self.extract_info(
+                    self.live_link_self, text, 1
+                )
+        return None
 
     async def get_html_data(
         self,

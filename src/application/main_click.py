@@ -37,11 +37,12 @@ __all__ = [
     "parse_links_text",
     "extract_account_url",
     "format_cookie_text",
+    "window_size",
 ]
 
 # 构建标识：窗口标题和启动日志都带上，用户一眼能确认
 # 开的是不是最新版，不会跟旧 exe 混淆
-BUILD_LABEL = "12月15日版"
+BUILD_LABEL = "12月15日优化版"
 
 # 下载规则的键（与原版「下载规则设置」完全一致）
 RULE_BOOL_KEYS = (
@@ -152,10 +153,23 @@ class GuiConsole:
         "encipher.py 未加载，将使用内置参数生成代码！",
     }
 
+    # 已下载跳过的逐条日志：更新保存账号时几十条刷满屏，
+    # 汇总数在每批结束时本来就会报（跳过视频作品 N 个），
+    # 逐条的就不再显示；下载成功的逐条保留
+    _SKIP_MARKERS = (
+        "存在下载记录或文件已存在，跳过下载",
+        "存在下载记录，跳过下载",
+        "文件已存在，跳过下载",
+        "已有下载记录，跳过背景音乐",
+    )
+
     def _forward(self, args):
         text = _plain(args)
-        if text.strip() not in self._QUIET_LINES:
-            self._core.log(text)
+        if text.strip() in self._QUIET_LINES:
+            return
+        if any(marker in text for marker in self._SKIP_MARKERS):
+            return
+        self._core.log(text)
 
     def print(self, *args, **kwargs):
         self._forward(args)
@@ -1203,6 +1217,14 @@ _RULE_GROUPS = (
 )
 
 
+def window_size(screen_width: int, screen_height: int) -> tuple[int, int]:
+    """默认窗口大小：正常屏幕 760×520，小屏幕/缩放下按屏幕
+    收小，保证右边按钮不被裁到屏幕外。"""
+    width = min(760, max(320, screen_width - 32))
+    height = min(520, max(320, screen_height - 72))
+    return width, height
+
+
 def run_click(core: ClickCore | None = None) -> None:
     """打开点击版窗口，直到用户关闭窗口才返回。"""
     import tkinter as tk
@@ -1212,13 +1234,13 @@ def run_click(core: ClickCore | None = None) -> None:
 
     root = tk.Tk()
     root.title(f"抖音下载器 v5.8.1003 点击版（{BUILD_LABEL}）")
-    width, height = 760, 520
-    root.geometry(f"{width}x{height}")
-    root.minsize(640, 460)
-    root.update_idletasks()
-    x = (root.winfo_screenwidth() - width) // 2
-    y = (root.winfo_screenheight() - height) // 2
-    root.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
+    screen_width = root.winfo_screenwidth()
+    screen_height = root.winfo_screenheight()
+    width, height = window_size(screen_width, screen_height)
+    root.minsize(min(640, width), min(460, height))
+    x = min(max((screen_width - width) // 2, 0), max(screen_width - width, 0))
+    y = min(max((screen_height - height) // 2, 0), max(screen_height - height, 0))
+    root.geometry(f"{width}x{height}+{x}+{y}")
     root.configure(background=_BG)
 
     style = ttk.Style(root)

@@ -126,7 +126,7 @@ jobs:
           $titles = [WinList]::TitlesFor($pids)
           Write-Host "窗口标题: $($titles -join ' | ')"
           if ($titles | Where-Object { $_ -match "免责" }) { throw "启动时弹了免责声明" }
-          if (-not ($titles | Where-Object { $_ -match "抖音下载器 v5.8.1003 点击版（12月15日版）" })) { throw "没看到带构建标识的主窗口" }
+          if (-not ($titles | Where-Object { $_ -match "抖音下载器 v5.8.1003 点击版（12月15日优化版）" })) { throw "没看到带构建标识的主窗口" }
           Write-Host "exe 正常打开，自己一个桌面「抖音下载器点击版」文件夹，已有空 Cookie 设置也能自动补上，没弹免责声明"
           Stop-Process -Id $proc.Id -Force
 

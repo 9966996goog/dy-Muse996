@@ -907,7 +907,7 @@ def test_mix_saved_empty_gives_plain_hint(monkeypatch):
 
 
 def test_build_label_and_manual_recover_cookie(monkeypatch):
-    assert main_click.BUILD_LABEL == "12月15日版"
+    assert main_click.BUILD_LABEL == "12月15日优化版"
     calls = []
 
     def recoverer():
@@ -924,7 +924,7 @@ def test_build_label_and_manual_recover_cookie(monkeypatch):
     try:
         _status, seen = wait_event(core, "ready")
         logs = [payload for kind, payload in seen if kind == "log"]
-        assert any("12月15日版" in line for line in logs)
+        assert any("12月15日优化版" in line for line in logs)
         checked_before = app.checked_settings
         logs = submit_and_wait(
             core, "自动找回 Cookie", core.job_recover_cookie
@@ -1078,3 +1078,140 @@ def test_download_404_does_not_retry_five_times(tmp_path):
     assert len(calls) == 1
     assert any("404" in line and "跳过" in line for line in warnings)
     assert not any("重试" in line for line in warnings)
+
+
+def test_standard_account_link_parsed_locally_without_request():
+    # 保存账号存的标准主页链接本地就能认 ID，不该再联网
+    # 请求主页并等随机延迟；短链才走联网解析
+    from src.link.extractor import Extractor
+
+    extractor = object.__new__(Extractor)
+    calls = []
+
+    class FakeRequester:
+        async def run(self, text, proxy=None):
+            calls.append(text)
+            return "https://www.douyin.com/user/MS4wShortResolved"
+
+    extractor.requester = FakeRequester()
+    result = asyncio.run(
+        extractor.run("https://www.douyin.com/user/MS4wAAA", "user")
+    )
+    assert result == ["MS4wAAA"]
+    assert calls == []
+    result = asyncio.run(extractor.run("https://v.douyin.com/abc/", "user"))
+    assert result == ["MS4wShortResolved"]
+    assert len(calls) == 1
+
+
+def test_data_request_wait_moved_before_next_request(monkeypatch):
+    # 请求间隔不变，但等待挪到下一次请求前：已拿到的数据
+    # 立刻返回，最后一页后不再白等
+    from src.interface import template as template_module
+    from src.interface.template import API
+
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(template_module, "sleep", fake_sleep)
+    monkeypatch.setattr(template_module, "get_wait_time", lambda: 6.0)
+    API._last_data_response_at = 0.0
+    API._next_data_delay = 0.0
+    try:
+        asyncio.run(API._pace_before_data_request())
+        assert sleeps == []  # 第一次请求不等
+        API._mark_data_response()
+        asyncio.run(API._pace_before_data_request())
+        assert len(sleeps) == 1 and 5.0 < sleeps[0] <= 6.0
+    finally:
+        API._last_data_response_at = 0.0
+        API._next_data_delay = 0.0
+
+
+def test_skipped_works_not_logged_one_by_one():
+    lines = []
+    console = main_click.GuiConsole(SimpleNamespace(log=lines.append))
+    console.print("【视频】某作品 存在下载记录或文件已存在，跳过下载")
+    console.print("【音乐】某作品 已有下载记录，跳过背景音乐")
+    assert lines == []
+    console.print("【视频】某作品 文件下载成功")
+    console.print("跳过已下载：视频 48 个")
+    assert len(lines) == 2
+
+
+def test_window_size_clamped_to_screen():
+    assert main_click.window_size(1920, 1080) == (760, 520)
+    width, height = main_click.window_size(700, 500)
+    assert width <= 700 - 32 and height <= 500 - 72
+    width, height = main_click.window_size(320, 320)
+    assert width == 320 and height == 320
+
+
+def test_404_file_remembered_and_skipped_next_time(tmp_path):
+    # 连续两次 404 后记住：下一次直接跳过、不联网请求；
+    # 第一次仍正常请求并说明
+    from curl_cffi.requests.exceptions import HTTPError
+
+    from src.downloader.download import Downloader
+
+    calls = []
+
+    class FakeClient:
+        async def request(self, method, url, headers=None, stream=True):
+            calls.append(url)
+            raise HTTPError("HTTP Error 404: ")
+
+    class FakeMissingRecorder:
+        def __init__(self):
+            self.state = None
+
+        async def missing_file_state(self, id_, file_name):
+            return self.state
+
+        async def note_missing_file(self, id_, file_name, expire):
+            count = (self.state or {}).get("count", 0) + 1
+            self.state = {"count": count, "last_seen": time.time()}
+            return count
+
+        async def clear_missing_file(self, id_, file_name):
+            self.state = None
+
+    warnings = []
+    downloader = object.__new__(Downloader)
+    downloader.semaphore = asyncio.Semaphore(1)
+    downloader.client = FakeClient()
+    downloader.client_tiktok = FakeClient()
+    downloader.headers = {}
+    downloader.headers_tiktok = {}
+    downloader.max_retry = 5
+    downloader.recorder = FakeMissingRecorder()
+    downloader.missing_404_files = set()
+    downloader.suppressed_missing_files = set()
+    downloader.log = SimpleNamespace(
+        info=lambda *a, **k: None, warning=warnings.append,
+        error=warnings.append,
+    )
+    downloader.console = SimpleNamespace(warning=warnings.append)
+
+    def once():
+        return asyncio.run(
+            downloader.request_file(
+                "https://example.com/gone.mp4",
+                tmp_path / "temp",
+                tmp_path / "actual.mp4",
+                "某实况",
+                "work404",
+                "mp4",
+                SimpleNamespace(),
+                None,
+            )
+        )
+
+    assert once() is False and len(calls) == 1
+    assert once() is False and len(calls) == 2
+    assert any("连续两次" in line for line in warnings)
+    # 第三次：已记住，直接跳过，不再联网
+    assert once() is False and len(calls) == 2
+    assert ("work404", "actual.mp4") in downloader.suppressed_missing_files

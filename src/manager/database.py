@@ -1,4 +1,5 @@
 from asyncio import CancelledError
+from time import time
 from contextlib import suppress
 from shutil import move
 
@@ -55,6 +56,16 @@ class Database:
         await self.database.execute("""CREATE TABLE IF NOT EXISTS option_data (
         NAME TEXT PRIMARY KEY,
         VALUE TEXT NOT NULL
+        );""")
+        # 服务器上已不存在（404）的文件记在这里：连续两次都
+        # 404 后一段时间内直接跳过，不再每次更新都重试一遍、
+        # 报一遍未完成。过期后会再试，不会永久误杀。
+        await self.database.execute("""CREATE TABLE IF NOT EXISTS missing_file_data (
+        WORK_ID TEXT NOT NULL,
+        FILE_NAME TEXT NOT NULL,
+        COUNT INTEGER NOT NULL DEFAULT 1,
+        LAST_SEEN INTEGER NOT NULL,
+        PRIMARY KEY (WORK_ID, FILE_NAME)
         );""")
 
     async def __write_default_config(self):
@@ -171,25 +182,75 @@ class Database:
         )
         row = await self.cursor.fetchone()
         deleted = row["CNT"] if row else 0
+        # 用户删记录是想重新下载，404 记住的跳过也要一并清掉
+        await self.database.execute(
+            "DELETE FROM missing_file_data WHERE WORK_ID IN "
+            f"(SELECT ID FROM download_data WHERE {where});",
+            args,
+        )
         await self.database.execute(
             f"DELETE FROM download_data WHERE {where};", args
         )
         await self.database.commit()
         return deleted
 
-    async def delete_download_data(self, ids: list | tuple | str):
+    async def delete_download_data(
+        self, ids: list | tuple | str, clear_missing: bool = False
+    ):
         if not ids:
             return
         if isinstance(ids, str):
             ids = [ids]
-        [await self.__delete_download_data(i) for i in ids]
+        [await self.__delete_download_data(i, clear_missing) for i in ids]
         await self.database.commit()
 
-    async def __delete_download_data(self, id_: str):
+    async def __delete_download_data(self, id_: str, clear_missing: bool = False):
         await self.database.execute("DELETE FROM download_data WHERE ID=?", (id_,))
+        # 只有用户主动删记录想重新下载时才清 404 记住的跳过；
+        # 程序内部清不可信记录时不能清，否则 404 记不住
+        if clear_missing:
+            await self.database.execute(
+                "DELETE FROM missing_file_data WHERE WORK_ID=?", (id_,)
+            )
 
     async def delete_all_download_data(self):
         await self.database.execute("DELETE FROM download_data")
+        await self.database.execute("DELETE FROM missing_file_data")
+        await self.database.commit()
+
+    async def read_missing_file(self, work_id: str, file_name: str):
+        await self.cursor.execute(
+            "SELECT COUNT, LAST_SEEN FROM missing_file_data "
+            "WHERE WORK_ID=? AND FILE_NAME=?",
+            (work_id, file_name),
+        )
+        row = await self.cursor.fetchone()
+        if not row:
+            return None
+        return {"count": row["COUNT"], "last_seen": row["LAST_SEEN"]}
+
+    async def note_missing_file(
+        self, work_id: str, file_name: str, expire_seconds: int
+    ) -> int:
+        """记一次 404，返回累计次数；上次记录已过期则重新计数。"""
+        now = int(time())
+        old = await self.read_missing_file(work_id, file_name)
+        count = 1
+        if old and now - old["last_seen"] <= expire_seconds:
+            count = old["count"] + 1
+        await self.database.execute(
+            "REPLACE INTO missing_file_data "
+            "(WORK_ID, FILE_NAME, COUNT, LAST_SEEN) VALUES (?,?,?,?)",
+            (work_id, file_name, count, now),
+        )
+        await self.database.commit()
+        return count
+
+    async def clear_missing_file(self, work_id: str, file_name: str):
+        await self.database.execute(
+            "DELETE FROM missing_file_data WHERE WORK_ID=? AND FILE_NAME=?",
+            (work_id, file_name),
+        )
         await self.database.commit()
 
     async def __aenter__(self):
