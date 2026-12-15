@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.application import main_click
 from src.application.main_click import (
-    FUNCTIONS,
     ClickCore,
     extract_account_url,
     parse_links_text,
@@ -31,19 +30,12 @@ class FakeLinks:
             if match:
                 return [match.group(1)]
             return ["sec123"] if "v.douyin.com" in url else []
-        if type_ == "mix":
-            return (True, ["mix456"]) if "mix" in url else (None, [])
-        if type_ == "live":
-            return ["room789"] if "live" in url else []
         return []
 
 
 class FakeExtractor:
     async def run(self, data, record, type_="batch", **kwargs):
         return data
-
-    def extract_mix_collect_info(self, data):
-        return [{"title": "合集甲", "id": "m1"}, {"title": "合集乙", "id": "m2"}]
 
 
 class FakeDownloader:
@@ -71,9 +63,6 @@ class FakeEngine:
     async def _TikTok__account_detail_handle(self, links, tiktok=False):
         self.calls.append(("account_handle", links, tiktok))
 
-    async def _TikTok__mix_handle(self, mix_id, ids, tiktok=False):
-        self.calls.append(("mix_handle", mix_id, ids, tiktok))
-
     async def account_detail_batch(self):
         self.calls.append(("account_saved",))
 
@@ -86,19 +75,6 @@ class FakeEngine:
     async def deal_account_detail(self, index, sec_user_id, **kwargs):
         self.calls.append(("deal_one", index, sec_user_id, kwargs))
 
-    async def mix_batch(self):
-        self.calls.append(("mix_saved",))
-
-    async def get_live_data(self, room_id):
-        return {
-            "title": "直播间",
-            "nickname": "主播",
-            "user_count_str": "100",
-            "total_user_str": "200",
-            "status": 2,
-            "flv_pull_url": {"高清": "https://example.com/a.flv"},
-            "hls_pull_url_map": {"高清": "https://example.com/a.m3u8"},
-        }
 
 
 class FakeSettings:
@@ -186,9 +162,6 @@ class FakeApp:
             root=Path("/tmp"),
             folder_name="Download",
             accounts_urls=[],
-            mix_urls=[object(), object()],
-            download=True,
-            live_qualities="",
             album_threshold=2,
             live_folder_music=True,
             video_root_mode=True,
@@ -277,15 +250,17 @@ def submit_and_wait(core, title, factory):
     return wait_job_done(core)
 
 
-def test_menu_mapping_covers_original_functions():
-    mapping = {key: [s for s, _ in sources] for key, _, sources in FUNCTIONS}
-    assert mapping == {
-        "account": ["link", "txt"],
-        "live": ["link"],
-        "mix": ["link", "saved", "collection", "txt"],
-    }
-    labels = [label for _, label, _ in FUNCTIONS]
-    assert labels == ["批量下载账号作品", "获取直播拉流地址", "批量下载合集作品"]
+def test_download_page_only_account_link():
+    # 直播、合集、文本文档读已删：下载页只剩粘贴主页链接，
+    # 点击版也没有这些任务函数
+    assert not hasattr(ClickCore, "job_live_link")
+    assert not hasattr(ClickCore, "job_mix_link")
+    assert not hasattr(ClickCore, "job_mix_saved")
+    assert not hasattr(ClickCore, "job_mix_collection")
+    assert not hasattr(ClickCore, "job_mix_txt")
+    assert not hasattr(ClickCore, "job_account_txt")
+    assert not hasattr(ClickCore, "_read_txt")
+    assert not hasattr(ClickCore, "_from_txt")
 
 
 def test_parse_links_text_keeps_share_text():
@@ -295,7 +270,7 @@ def test_parse_links_text_keeps_share_text():
     assert parse_links_text(None) == ""
 
 
-def test_account_and_mix_link_jobs(monkeypatch):
+def test_account_link_and_saved_jobs(monkeypatch):
     core, _app = make_core(monkeypatch)
     try:
         wait_event(core, "ready")
@@ -306,9 +281,6 @@ def test_account_and_mix_link_jobs(monkeypatch):
         # 任务结束后引擎会重建，调用记录在上一个引擎上
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert any(c[0] == "account_handle" for c in all_calls)
-        submit_and_wait(core, "合集", lambda: core.job_mix_link("https://douyin.com/mix/y"))
-        all_calls = [c for e in FakeEngine.instances for c in e.calls]
-        assert ("mix_handle", True, ["mix456"], False) in all_calls
         submit_and_wait(
             core, "保存账号",
             lambda: core.job_save_account(
@@ -316,33 +288,8 @@ def test_account_and_mix_link_jobs(monkeypatch):
             ),
         )
         submit_and_wait(core, "已保存账号", core.job_account_saved)
-        submit_and_wait(core, "已保存合集", core.job_mix_saved)
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert ("account_saved",) in all_calls
-        assert ("mix_saved",) in all_calls
-    finally:
-        core.shutdown()
-
-
-def test_live_link_asks_quality_by_click(monkeypatch):
-    core, _app = make_core(monkeypatch)
-    try:
-        wait_event(core, "ready")
-        ok, error = core.submit(
-            "直播", lambda: core.job_live_link("https://live.douyin.com/live/1")
-        )
-        assert ok, error
-        payload, _seen = wait_event(core, "pick_live_quality")
-        options, answer, done = payload
-        assert options == ["高清"]
-        answer["value"] = 0
-        done.set()
-        wait_job_done(core)
-        downloads = [
-            c for e in FakeEngine.instances for c in e.downloader.calls
-        ]
-        assert downloads and downloads[0][0] == "live"
-        assert downloads[0][1][0][1] == "https://example.com/a.flv"
     finally:
         core.shutdown()
 
@@ -653,12 +600,6 @@ def test_paste_account_download_auto_saves_account(monkeypatch):
         wait_event(core, "ready")
         assert core.list_saved_accounts() == []
 
-        # 合集下载不往账号列表里存
-        submit_and_wait(
-            core, "合集", lambda: core.job_mix_link("https://douyin.com/mix/y")
-        )
-        assert core.list_saved_accounts() == []
-
         # 无效链接认不出账号：不自动保存，也不下载
         submit_and_wait(
             core, "账号", lambda: core.job_account_link("https://example.com/nope")
@@ -889,21 +830,6 @@ def test_disabled_saved_account_download_one_enables_it(monkeypatch):
         assert app.settings.data["accounts_urls"][0]["enable"] is True
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert any(c[0] == "deal_one" for c in all_calls)
-    finally:
-        core.shutdown()
-
-
-def test_mix_saved_empty_gives_plain_hint(monkeypatch):
-    core, app = make_core(monkeypatch)
-    try:
-        wait_event(core, "ready")
-        app.parameter.mix_urls = []
-        logs = submit_and_wait(core, "批量下载合集作品", core.job_mix_saved)
-        logs += drain_logs(core)
-        assert any("还没有保存合集" in line for line in logs)
-        assert any("没有完成" in line for line in logs)
-        all_calls = [c for e in FakeEngine.instances for c in e.calls]
-        assert ("mix_saved",) not in all_calls
     finally:
         core.shutdown()
 

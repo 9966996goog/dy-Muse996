@@ -2,8 +2,8 @@
 """点击版界面（主版 v5.8.1003）：把命令菜单换成鼠标点击。
 
 原版下载逻辑原封不动：本文件只做界面层的事——按钮、粘贴框、
-文件选择框、文字日志区。下载仍走原版 TikTok 引擎（账号作品 /
-直播拉流 / 合集作品），并发、分页、重试、跳过已下载、文件命名、
+文件选择框、文字日志区。下载仍走原版 TikTok 引擎（只保留账号作品），
+并发、分页、重试、跳过已下载、文件命名、
 默认画质等全部沿用原版设置与代码，本文件不改任何引擎文件。
 
 引擎跑在后台线程的事件循环里，窗口不卡；「停止」取消当前任务，
@@ -27,7 +27,7 @@ import threading
 from pathlib import Path
 from time import localtime, strftime
 
-from ..interface import API, CollectsMix
+from ..interface import API
 from ..translation import _
 from .main_terminal import TikTok
 
@@ -477,7 +477,6 @@ class ClickCore:
             "record": bool(self.app.config.get("Record")),
             "logger": bool(self.app.config.get("Logger")),
             "accounts_count": len(parameter.accounts_urls),
-            "mix_count": len(parameter.mix_urls),
         }
 
     # ---------- 任务投递 / 停止 ----------
@@ -920,174 +919,6 @@ class ClickCore:
         self.feedback("saved", message)
         return True
 
-    async def job_account_txt(self, path: str) -> bool:
-        text = self._read_txt(path)
-        if text is None:
-            return False
-        return await self._from_txt(
-            text,
-            type_="user",
-            error="文本文档里没认出账号主页链接，检查一下文件内容。",
-            callback=self.engine._TikTok__account_detail_handle,
-        )
-
-    # ---------- 合集作品 ----------
-
-    async def job_mix_link(self, text: str) -> bool:
-        url = parse_links_text(text)
-        if not url:
-            self.log("先把合集或作品链接粘贴进来，再点开始。")
-            return False
-        mix_id, ids = await self.engine.links.run(url, type_="mix")
-        if not ids:
-            self.log("没认出这是合集或作品链接，检查一下链接再试。")
-            return False
-        await self.engine._TikTok__mix_handle(mix_id, ids)
-        return True
-
-    async def job_mix_saved(self) -> bool:
-        if not getattr(self.app.parameter, "mix_urls", None):
-            self.log(
-                "还没有保存合集。这个入口用的是以前在设置里存好的合集，"
-                "没存过就用「粘贴合集或作品链接」或「从我收藏的合集里选」。"
-            )
-            return False
-        await self.engine.mix_batch()
-        return True
-
-    async def job_mix_txt(self, path: str) -> bool:
-        text = self._read_txt(path)
-        if text is None:
-            return False
-        return await self._from_txt(
-            text,
-            type_="mix",
-            error="文本文档里没认出合集或作品链接，检查一下文件内容。",
-            callback=self.engine._TikTok__mix_handle,
-        )
-
-    async def job_mix_collection(self) -> bool:
-        # 原版「获取当前账号收藏合集列表」，选序号改成点选
-        if not self.app.parameter.cookie_state:
-            self.log("Cookie 还没保存或已失效，先去「设置」页保存 Cookie。")
-            return False
-        data = await CollectsMix(self.app.parameter).run()
-        if not any(data):
-            self.log("没有获取到收藏合集列表。")
-            return False
-        data = self.engine.extractor.extract_mix_collect_info(data)
-        picked = self.ask(
-            "pick_mix", [str(i.get("title") or i.get("id") or "") for i in data]
-        )
-        if not picked:
-            self.log("没有选择合集，已取消。")
-            return False
-        ids = [data[i]["id"] for i in picked if 0 <= i < len(data)]
-        if not ids:
-            return False
-        await self.engine._TikTok__mix_handle(True, ids)
-        return True
-
-    # ---------- 直播拉流地址 ----------
-
-    async def job_live_link(self, text: str) -> bool:
-        url = parse_links_text(text)
-        if not url:
-            self.log("先把直播链接粘贴进来，再点开始。")
-            return False
-        ids = await self.engine.links.run(url, type_="live")
-        if not ids:
-            self.log("没认出这是直播链接，检查一下链接再试。")
-            return False
-        live_data = [await self.engine.get_live_data(i) for i in ids]
-        live_data = await self.engine.extractor.run(live_data, None, "live")
-        if not [i for i in live_data if i]:
-            self.log("没拿到直播信息，可能直播已经结束或链接不对。")
-            return False
-        tasks = []
-        for item in live_data:
-            if not item:
-                continue
-            self.log(f"直播标题: {item['title']}")
-            self.log(f"主播昵称: {item['nickname']}")
-            self.log(f"在线观众: {item['user_count_str']}")
-            self.log(f"观看次数: {item['total_user_str']}")
-            if item["status"] == 4:
-                self.log("当前直播已结束！")
-                continue
-            self.log("FLV 拉流地址: ")
-            for i, (k, v) in enumerate(item["flv_pull_url"].items(), start=1):
-                self.log(f"{i} {k} {v}")
-            self.log("M3U8 拉流地址: ")
-            for i, (k, v) in enumerate(
-                item["hls_pull_url_map"].items(), start=1
-            ):
-                self.log(f"{i} {k} {v}")
-            if self.app.parameter.download:
-                picked = self._choice_live_quality(
-                    item["flv_pull_url"], item["hls_pull_url_map"]
-                )
-                if picked:
-                    tasks.append((item, *picked))
-        if tasks:
-            await self.engine.downloader.run(tasks, type_="live")
-        else:
-            self.log("直播地址已经显示在上面了，没有下载直播。")
-        return True
-
-    def _choice_live_quality(self, flv_items: dict, m3u8_items: dict):
-        # 与原版 _choice_live_quality 相同逻辑，输序号改成点选；
-        # 设置里写了 live_qualities 时仍按原版直接用那个清晰度
-        if not self.engine.ffmpeg:
-            self.log("这台电脑缺少下载直播需要的工具，只能看地址，不能下载直播。")
-            return None
-        preset = self.app.parameter.live_qualities
-        if preset:
-            if u := flv_items.get(preset):
-                return u, m3u8_items.get(preset)
-            try:
-                i = int(preset) - 1
-            except ValueError:
-                self.log("设置里的直播清晰度不对，跳过下载，只显示地址。")
-                return None
-            if not 0 <= i < len(flv_items):
-                self.log("设置里的直播清晰度不对，跳过下载，只显示地址。")
-                return None
-            return list(flv_items.values())[i], list(m3u8_items.values())[i]
-        keys = list(flv_items.keys())
-        picked = self.ask("pick_live_quality", keys)
-        if picked is None or not 0 <= picked < len(keys):
-            self.log("没有选择清晰度，跳过下载，只显示地址。")
-            return None
-        key = keys[picked]
-        return flv_items[key], m3u8_items.get(key)
-
-    # ---------- 文本文档来源（原版 _read_from_txt 的同一逻辑） ----------
-
-    def _read_txt(self, path: str):
-        if not path:
-            self.log("先点「选择文本文档」选一个文件，再点开始。")
-            return None
-        file = Path(path)
-        if not file.is_file():
-            self.log(f"{path} 文件不存在！")
-            return None
-        try:
-            return file.read_text(encoding="UTF-8-SIG")
-        except Exception as error:  # noqa: BLE001
-            self.log(f"{path} 文件读取异常: {error}")
-            return None
-
-    async def _from_txt(self, text, type_, error, callback) -> bool:
-        links = await self.engine.links.run(text, type_)
-        if not links or not isinstance(links[0], bool | None):
-            links = [links]
-        if not links[-1]:
-            self.log(error)
-            return False
-        await callback(*links, tiktok=False)
-        return True
-
     # ---------- 设置 ----------
 
     async def job_save_cookie(self, text: str) -> bool:
@@ -1257,38 +1088,7 @@ _BORDER = "#D4D4D4"
 _FONT = ("Microsoft YaHei UI", 11)
 _FONT_SMALL = ("Microsoft YaHei UI", 10)
 
-# 功能与来源：(功能键, 功能名, [(来源键, 来源名), ...])
-FUNCTIONS = (
-    (
-        "account",
-        "批量下载账号作品",
-        (
-            ("link", "粘贴主页链接"),
-            ("txt", "从文本文档读"),
-        ),
-    ),
-    (
-        "live",
-        "获取直播拉流地址",
-        (("link", "粘贴直播链接"),),
-    ),
-    (
-        "mix",
-        "批量下载合集作品",
-        (
-            ("link", "粘贴合集或作品链接"),
-            ("saved", "用已保存的合集"),
-            ("collection", "从我收藏的合集里选"),
-            ("txt", "从文本文档读"),
-        ),
-    ),
-)
-
-_LINK_HINT = {
-    "account": "把账号主页链接粘贴到这里（整段分享文字也可以），点开始下载并自动保存这个主播",
-    "live": "把直播链接粘贴到这里（整段分享文字也可以）",
-    "mix": "把合集或作品链接粘贴到这里（整段分享文字也可以）",
-}
+_LINK_HINT = "把账号主页链接粘贴到这里（整段分享文字也可以），点开始下载并自动保存这个主播"
 
 _RULE_GROUPS = (
     (
@@ -1515,21 +1315,8 @@ def run_click(core: ClickCore | None = None) -> None:
     page = ttk.Frame(notebook)
     notebook.add(page, text="下载")
 
-    func_var = tk.StringVar(value="account")
-    source_var = tk.StringVar(value="link")
-    func_row = ttk.Frame(page)
-    func_row.pack(fill="x", padx=10, pady=(10, 2))
-    for key, label, _sources in FUNCTIONS:
-        ttk.Radiobutton(
-            func_row, text=label, value=key, variable=func_var,
-            command=lambda: refresh_source_row(),
-        ).pack(side="left", padx=(0, 14))
-
-    source_row = ttk.Frame(page)
-    source_row.pack(fill="x", padx=10, pady=2)
-    source_buttons: dict[str, ttk.Radiobutton] = {}
-
     link_row = ttk.Frame(page)
+    link_row.pack(fill="x", padx=10, pady=(12, 0))
     link_var = tk.StringVar()
     link_entry = ttk.Entry(link_row, textvariable=link_var)
     link_entry.pack(side="left", fill="x", expand=True)
@@ -1540,68 +1327,8 @@ def run_click(core: ClickCore | None = None) -> None:
         link_row, text="清空", command=lambda: link_var.set("")
     ).pack(side="left", padx=(6, 0))
     add_context_menu(link_entry, paste=lambda: paste_into(link_entry))
-    hint_var = tk.StringVar(value=_LINK_HINT["account"])
-    hint_label = ttk.Label(page, textvariable=hint_var, style="Sub.TLabel")
-
-    file_row = ttk.Frame(page)
-    file_var = tk.StringVar(value="还没有选文件")
-    file_path = {"path": ""}
-
-    def choose_file() -> None:
-        path = filedialog.askopenfilename(
-            parent=root,
-            title="选择文本文档",
-            filetypes=[("文本文档", "*.txt"), ("所有文件", "*.*")],
-        )
-        if path:
-            file_path["path"] = path
-            file_var.set(path)
-
-    ttk.Button(file_row, text="选择文本文档", command=choose_file).pack(side="left")
-    ttk.Label(file_row, textvariable=file_var, style="Sub.TLabel").pack(
-        side="left", padx=8
-    )
-
-    saved_hint = ttk.Label(page, style="Sub.TLabel")
-
-    def refresh_source_row() -> None:
-        func = func_var.get()
-        sources = next(s for k, _l, s in FUNCTIONS if k == func)
-        for btn in source_buttons.values():
-            btn.destroy()
-        source_buttons.clear()
-        if source_var.get() not in [k for k, _l in sources]:
-            source_var.set(sources[0][0])
-        if len(sources) > 1:
-            for key, label in sources:
-                btn = ttk.Radiobutton(
-                    source_row, text=label, value=key, variable=source_var,
-                    command=refresh_input_rows,
-                )
-                btn.pack(side="left", padx=(0, 12))
-                source_buttons[key] = btn
-        refresh_input_rows()
-
-    def refresh_input_rows() -> None:
-        func, source = func_var.get(), source_var.get()
-        link_row.pack_forget()
-        hint_label.pack_forget()
-        file_row.pack_forget()
-        saved_hint.pack_forget()
-        if source == "link":
-            hint_var.set(_LINK_HINT[func])
-            link_row.pack(fill="x", padx=10, pady=(6, 0), before=action_row)
-            hint_label.pack(anchor="w", padx=12, pady=(2, 0), before=action_row)
-        elif source == "txt":
-            file_row.pack(fill="x", padx=10, pady=(6, 0), before=action_row)
-        elif source == "saved":
-            saved_hint.configure(
-                text="用设置文件里已保存的合集链接，点「开始」就下载。"
-            )
-            saved_hint.pack(anchor="w", padx=12, pady=(6, 0), before=action_row)
-        elif source == "collection":
-            saved_hint.configure(text="点「开始」后，会弹出你收藏的合集列表，点选要下载的。")
-            saved_hint.pack(anchor="w", padx=12, pady=(6, 0), before=action_row)
+    hint_label = ttk.Label(page, text=_LINK_HINT, style="Sub.TLabel")
+    hint_label.pack(anchor="w", padx=12, pady=(2, 0))
 
     action_row = ttk.Frame(page)
     action_row.pack(fill="x", padx=10, pady=(10, 6))
@@ -1639,20 +1366,10 @@ def run_click(core: ClickCore | None = None) -> None:
     ttk.Button(bottom_row, text="清空日志", command=clear_log).pack(side="right")
 
     def start_job() -> None:
-        func, source = func_var.get(), source_var.get()
-        title = next(l for k, l, _s in FUNCTIONS if k == func)
         link = link_var.get()
-        path = file_path["path"]
-        jobs = {
-            ("account", "link"): lambda: core.job_account_link(link),
-            ("account", "txt"): lambda: core.job_account_txt(path),
-            ("live", "link"): lambda: core.job_live_link(link),
-            ("mix", "link"): lambda: core.job_mix_link(link),
-            ("mix", "saved"): core.job_mix_saved,
-            ("mix", "collection"): core.job_mix_collection,
-            ("mix", "txt"): lambda: core.job_mix_txt(path),
-        }
-        ok, error = core.submit(title, jobs[(func, source)])
+        ok, error = core.submit(
+            "批量下载账号作品", lambda: core.job_account_link(link)
+        )
         if not ok:
             messagebox.showwarning("暂时不能开始", error, parent=root)
 
@@ -2251,49 +1968,7 @@ def run_click(core: ClickCore | None = None) -> None:
         dialog.transient(root)
         dialog.grab_set()
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
-        if kind == "pick_mix":
-            dialog.title("选择要下载的收藏合集")
-            dialog.geometry("440x380")
-            ttk.Label(dialog, text="点选要下载的合集（可多选）：").pack(
-                anchor="w", padx=12, pady=(12, 4)
-            )
-            _c = THEMES[dark_state["enabled"]]
-            listbox = tk.Listbox(
-                dialog, selectmode="extended", font=_FONT,
-                background=_c["input"], foreground=_c["fg"],
-                selectbackground=_BLUE, selectforeground="#FFFFFF",
-                highlightbackground=_c["border"], highlightcolor=_c["border"],
-            )
-            for title in payload:
-                listbox.insert("end", title)
-            listbox.pack(fill="both", expand=True, padx=12)
-            row = ttk.Frame(dialog)
-            row.pack(fill="x", padx=12, pady=12)
-            ttk.Button(
-                row, text="全选",
-                command=lambda: listbox.selection_set(0, "end"),
-            ).pack(side="left")
-            ttk.Button(row, text="取消", command=lambda: finish(None)).pack(
-                side="right", padx=(6, 0)
-            )
-            ttk.Button(
-                row, text="开始下载选中的", style="Blue.TButton",
-                command=lambda: finish(list(listbox.curselection())),
-            ).pack(side="right")
-        elif kind == "pick_live_quality":
-            dialog.title("选择直播清晰度")
-            ttk.Label(dialog, text="下载这个直播吗？选一个清晰度：").pack(
-                anchor="w", padx=12, pady=(12, 4)
-            )
-            for index, key in enumerate(payload):
-                ttk.Button(
-                    dialog, text=str(key),
-                    command=lambda i=index: finish(i),
-                ).pack(fill="x", padx=12, pady=2)
-            ttk.Button(
-                dialog, text="不下载，只看地址", command=lambda: finish(None)
-            ).pack(fill="x", padx=12, pady=(6, 12))
-        else:  # ask_input：原版等回车的地方，改成点按钮
+        if kind == "ask_input":  # 原版等回车的地方，改成点按钮
             dialog.title("需要确认")
             ttk.Label(dialog, text=payload, wraplength=420).pack(
                 anchor="w", padx=12, pady=12
@@ -2434,7 +2109,7 @@ def run_click(core: ClickCore | None = None) -> None:
                         job_var.set("已结束")
                     else:
                         job_var.set("没有完成，看日志提示")
-                elif kind in ("pick_mix", "pick_live_quality", "ask_input"):
+                elif kind == "ask_input":
                     ask_payload, answer, done = payload
                     answer_dialog(kind, ask_payload, answer, done)
                 elif kind == "fatal":
@@ -2445,7 +2120,6 @@ def run_click(core: ClickCore | None = None) -> None:
         append_logs(pending_logs)
         root.after(50, poll_events)
 
-    refresh_source_row()
     core.start()
     root.after(50, poll_events)
     root.mainloop()
