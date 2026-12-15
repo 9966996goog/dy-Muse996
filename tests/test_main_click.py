@@ -71,6 +71,12 @@ class FakeEngine:
     async def account_detail_batch(self):
         self.calls.append(("account_saved",))
 
+    async def check_sec_user_id(self, url, tiktok=False):
+        return "sec-from-" + url.rstrip("/").rsplit("/", 1)[-1]
+
+    async def deal_account_detail(self, index, sec_user_id, **kwargs):
+        self.calls.append(("deal_one", index, sec_user_id, kwargs))
+
     async def mix_batch(self):
         self.calls.append(("mix_saved",))
 
@@ -561,5 +567,68 @@ def test_existing_saved_accounts_listed_and_deletable(monkeypatch):
             ),
         )
         assert [r["mark"] for r in core.list_saved_accounts()] == ["停用的", ""]
+    finally:
+        core.shutdown()
+
+
+def test_saved_one_download_only_selected_and_all(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        app.settings.data["accounts_urls"] = [
+            {
+                "mark": "甲主播",
+                "url": "https://www.douyin.com/user/MS4wAAA",
+                "tab": "post",
+                "earliest": "2024-01-01",
+                "latest": "",
+                "enable": True,
+            },
+            {
+                "mark": "乙主播",
+                "url": "https://www.douyin.com/user/MS4wBBB",
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": True,
+            },
+        ]
+
+        # 没选中就点「下载这个主播」：大白话提示，不下载
+        logs = submit_and_wait(
+            core, "下载这个主播", lambda: core.job_account_saved_one("")
+        )
+        assert any("点选一个主播" in line for line in logs)
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert not any(c[0] == "deal_one" for c in all_calls)
+
+        # 只下载选中的乙主播：走原版单账号路径，甲不下
+        submit_and_wait(
+            core, "下载这个主播",
+            lambda: core.job_account_saved_one(
+                "https://www.douyin.com/user/MS4wBBB"
+            ),
+        )
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        deals = [c for c in all_calls if c[0] == "deal_one"]
+        assert len(deals) == 1
+        assert deals[0][2] == "sec-from-MS4wBBB"
+        assert deals[0][3]["mark"] == "乙主播"
+        assert deals[0][3]["tiktok"] is False
+        assert ("account_saved",) not in all_calls
+
+        # 下载全部主播：走原版 account_detail_batch
+        submit_and_wait(core, "下载全部主播", core.job_account_saved)
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert ("account_saved",) in all_calls
+
+        # 选中的主播已被删掉：提示，不下载
+        logs = submit_and_wait(
+            core, "下载这个主播",
+            lambda: core.job_account_saved_one(
+                "https://www.douyin.com/user/MS4wGONE"
+            ),
+        )
+        assert any("不在保存列表" in line for line in logs)
     finally:
         core.shutdown()

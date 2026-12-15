@@ -345,6 +345,43 @@ class ClickCore:
             return
         await self.engine.account_detail_batch()
 
+    async def job_account_saved_one(self, url: str) -> None:
+        # 只下载选中的这一个已保存主播：与原版批量下载里处理
+        # 单个账号完全同一条路径（check_sec_user_id +
+        # deal_account_detail），保存时的备注/日期等设置照样生效
+        if not (url or "").strip():
+            self.log("先在「保存账号」列表里点选一个主播，再点「下载这个主播」。")
+            return
+        entry = None
+        data = self.app.settings.read()
+        for item in data.get("accounts_urls") or []:
+            if (
+                isinstance(item, dict)
+                and str(item.get("url") or "").strip() == url.strip()
+            ):
+                entry = item
+                break
+        if entry is None:
+            self.log("这个主播已经不在保存列表里了，刷新列表再选一次。")
+            self._emit("saved_accounts", self.list_saved_accounts())
+            return
+        if not entry.get("enable", True):
+            name = str(entry.get("mark") or "").strip()
+            self.log(
+                f"「{name or url}」在设置里是停用状态，先启用了才能下载。"
+            )
+            return
+        sec_user_id = await self.engine.check_sec_user_id(url, False)
+        if not sec_user_id:
+            self.log(f"{url} 提取账号 sec_user_id 失败")
+            return
+        await self.engine.deal_account_detail(
+            1,
+            **{k: v for k, v in entry.items() if k != "url"},
+            sec_user_id=sec_user_id,
+            tiktok=False,
+        )
+
     # ---------- 保存账号（原版 accounts_urls，点选管理） ----------
 
     def list_saved_accounts(self) -> list[dict]:
@@ -948,8 +985,8 @@ def run_click(core: ClickCore | None = None) -> None:
             file_row.pack(fill="x", padx=10, pady=(6, 0), before=action_row)
         elif source == "saved":
             saved_hint.configure(
-                text="下载「保存账号」页里存好的全部账号，点「开始」就一键更新，"
-                "下过的自动跳过。"
+                text="下载「保存账号」页里存好的全部主播，点「开始」就挨个更新；"
+                "只想下某一个，去「保存账号」页点选他。"
                 if func == "account"
                 else "用设置文件里已保存的合集链接，点「开始」就下载。"
             )
@@ -1020,8 +1057,8 @@ def run_click(core: ClickCore | None = None) -> None:
     notebook.add(page_saved, text="保存账号")
     ttk.Label(
         page_saved,
-        text="把常看的主播存下来，以后在「下载」页选「用已保存的账号」"
-        "点开始，就一键更新全部，下过的自动跳过。",
+        text="把常看的主播存下来。点选一个主播可以只下载他，"
+        "也可以点「下载全部主播」挨个更新全部，下过的自动跳过。",
         style="Sub.TLabel",
         wraplength=700,
     ).pack(anchor="w", padx=12, pady=(12, 6))
@@ -1136,9 +1173,43 @@ def run_click(core: ClickCore | None = None) -> None:
             return
         notebook.select(page)
 
+    def download_saved_one() -> None:
+        if not saved_rows:
+            saved_feedback.set("还没有保存账号，先粘贴主页链接点「保存账号」")
+            return
+        selection = saved_tree.selection()
+        if not selection:
+            saved_feedback.set("先在列表里点一下要下载的主播")
+            return
+        row = saved_rows[int(selection[0])]
+        ok, error = core.submit(
+            "下载这个主播", lambda: core.job_account_saved_one(row["url"])
+        )
+        if not ok:
+            messagebox.showwarning("暂时不能下载", error, parent=root)
+            return
+        notebook.select(page)
+
+    def download_saved_all() -> None:
+        if not saved_rows:
+            saved_feedback.set("还没有保存账号，先粘贴主页链接点「保存账号」")
+            return
+        ok, error = core.submit("下载全部主播", core.job_account_saved)
+        if not ok:
+            messagebox.showwarning("暂时不能下载", error, parent=root)
+            return
+        notebook.select(page)
+
     ttk.Button(
         saved_bottom, text="删除选中的账号", command=delete_saved_account
     ).pack(side="right")
+    ttk.Button(
+        saved_bottom, text="下载全部主播", command=download_saved_all
+    ).pack(side="right", padx=(0, 6))
+    ttk.Button(
+        saved_bottom, text="下载这个主播", style="Blue.TButton",
+        command=download_saved_one,
+    ).pack(side="right", padx=(0, 6))
 
     # ---------- 页 3：设置 ----------
     page_set = ttk.Frame(notebook)
