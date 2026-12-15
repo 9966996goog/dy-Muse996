@@ -14,7 +14,12 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.application import main_click
-from src.application.main_click import FUNCTIONS, ClickCore, parse_links_text
+from src.application.main_click import (
+    FUNCTIONS,
+    ClickCore,
+    extract_account_url,
+    parse_links_text,
+)
 
 
 class FakeLinks:
@@ -84,13 +89,30 @@ class FakeEngine:
 class FakeSettings:
     def __init__(self):
         self.console = None
-        self.data = {"album_threshold": 2}
+        self.data = {
+            "album_threshold": 2,
+            # 原版默认那条空链接
+            "accounts_urls": [
+                {
+                    "mark": "",
+                    "url": "",
+                    "tab": "",
+                    "earliest": "",
+                    "latest": "",
+                    "enable": True,
+                }
+            ],
+        }
 
     def read(self):
-        return dict(self.data)
+        import copy
+
+        return copy.deepcopy(self.data)
 
     def update(self, data):
-        self.data = dict(data)
+        import copy
+
+        self.data = copy.deepcopy(data)
 
 
 class FakeCookie:
@@ -146,7 +168,7 @@ class FakeApp:
             cookie_state=True,
             root=Path("/tmp"),
             folder_name="Download",
-            accounts_urls=[object()],
+            accounts_urls=[],
             mix_urls=[object(), object()],
             download=True,
             live_qualities="",
@@ -179,6 +201,13 @@ class FakeApp:
 
     async def check_settings(self, restart=True):
         self.checked_settings += 1
+        # 模拟原版重读设置：已保存账号同步到 parameter（空链接和
+        # 停用的会被原版 check_urls_params 过滤掉）
+        self.parameter.accounts_urls = [
+            SimpleNamespace(**item)
+            for item in self.settings.data.get("accounts_urls") or []
+            if item.get("url") and item.get("enable", True)
+        ]
 
     async def change_config(self, key):
         self.config[key] = 0 if self.config[key] else 1
@@ -214,17 +243,20 @@ def wait_event(core, kind, timeout=5):
 
 def wait_job_done(core, timeout=5):
     deadline = time.time() + timeout
+    logs = []
     while time.time() < deadline:
         kind, payload = core.events.get(timeout=0.2)
+        if kind == "log":
+            logs.append(payload)
         if kind == "job" and payload[0] is False:
-            return
+            return logs
     raise AssertionError("任务没有结束")
 
 
 def submit_and_wait(core, title, factory):
     ok, error = core.submit(title, factory)
     assert ok, error
-    wait_job_done(core)
+    return wait_job_done(core)
 
 
 def test_menu_mapping_covers_original_functions():
@@ -259,6 +291,12 @@ def test_account_and_mix_link_jobs(monkeypatch):
         submit_and_wait(core, "合集", lambda: core.job_mix_link("https://douyin.com/mix/y"))
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert ("mix_handle", True, ["mix456"], False) in all_calls
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account(
+                "https://www.douyin.com/user/MS4wLjABAAAAtest", "测试主播"
+            ),
+        )
         submit_and_wait(core, "已保存账号", core.job_account_saved)
         submit_and_wait(core, "已保存合集", core.job_mix_saved)
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
@@ -307,6 +345,10 @@ def test_stop_cancels_and_can_start_again(monkeypatch):
         wait_job_done(core)
         assert not core.running
         # 停了之后能再开始下一次
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account("https://www.douyin.com/user/abc123"),
+        )
         submit_and_wait(core, "已保存账号", core.job_account_saved)
     finally:
         core.shutdown()
@@ -367,5 +409,157 @@ def test_old_config_disclaimer_zero_starts_without_disclaimer(monkeypatch):
         assert all(kind != "disclaimer" for kind, _ in seen)
         assert app.config["Disclaimer"] == 1
         assert app.database.updated == [("Disclaimer", 1)]
+    finally:
+        core.shutdown()
+
+
+def drain_logs(core):
+    logs = []
+    while True:
+        try:
+            kind, payload = core.events.get_nowait()
+        except Exception:
+            break
+        if kind == "log":
+            logs.append(payload)
+    return logs
+
+
+def test_extract_account_url_from_share_text():
+    text = "复制打开抖音，看看【某主播】 https://v.douyin.com/iAbCdEf/ 好看"
+    assert extract_account_url(text) == "https://v.douyin.com/iAbCdEf/"
+    assert extract_account_url("https://www.douyin.com/user/MS4w123?from=1") == (
+        "https://www.douyin.com/user/MS4w123?from=1"
+    )
+    assert extract_account_url("没有链接的一段话") == ""
+    assert extract_account_url("") == ""
+
+
+def test_saved_accounts_save_dedupe_delete_and_download(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        # 默认空链接不算已保存账号
+        assert core.list_saved_accounts() == []
+
+        # 空列表点开始：大白话提示，不调用引擎批量下载
+        logs = submit_and_wait(core, "已保存账号", core.job_account_saved)
+        logs += drain_logs(core)
+        assert any("还没有保存账号" in line for line in logs)
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert ("account_saved",) not in all_calls
+
+        # 整段分享文字保存，带备注；格式跟原版一致
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account(
+                "看看【甲主播】 https://www.douyin.com/user/MS4wAAA 好看",
+                "甲主播",
+            ),
+        )
+        saved = app.settings.data["accounts_urls"]
+        assert saved == [
+            {
+                "mark": "甲主播",
+                "url": "https://www.douyin.com/user/MS4wAAA",
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": True,
+            }
+        ]
+        rows = core.list_saved_accounts()
+        assert rows == [
+            {
+                "mark": "甲主播",
+                "url": "https://www.douyin.com/user/MS4wAAA",
+                "enable": True,
+            }
+        ]
+        # 保存马上生效：parameter 里已经有了，不用重启
+        assert [a.url for a in app.parameter.accounts_urls] == [
+            "https://www.douyin.com/user/MS4wAAA"
+        ]
+
+        # 同一个账号换个带参数的链接再存：去重并提示
+        drain_logs(core)
+        logs = submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account(
+                "https://www.douyin.com/user/MS4wAAA?from_tab=1", "别的名字"
+            ),
+        )
+        assert len(app.settings.data["accounts_urls"]) == 1
+        assert any("已经保存过了" in line for line in logs + drain_logs(core))
+
+        # 没链接的文字不存
+        submit_and_wait(
+            core, "保存账号", lambda: core.job_save_account("随便一段话")
+        )
+        assert len(app.settings.data["accounts_urls"]) == 1
+
+        # 保存后马上能用已保存账号下载（走原版 account_detail_batch）
+        submit_and_wait(core, "已保存账号", core.job_account_saved)
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert ("account_saved",) in all_calls
+
+        # 删除后列表空了，再点开始又回到提示
+        submit_and_wait(
+            core, "删除保存的账号",
+            lambda: core.job_delete_saved_account(
+                "https://www.douyin.com/user/MS4wAAA"
+            ),
+        )
+        assert core.list_saved_accounts() == []
+        assert app.parameter.accounts_urls == []
+    finally:
+        core.shutdown()
+
+
+def test_existing_saved_accounts_listed_and_deletable(monkeypatch):
+    # 用户以前手改设置文件存的账号：能列出来、能删，不弄丢
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        app.settings.data["accounts_urls"] = [
+            {
+                "mark": "老账号",
+                "url": "https://www.douyin.com/user/MS4wOLD",
+                "tab": "post",
+                "earliest": "2024-01-01",
+                "latest": "",
+                "enable": True,
+            },
+            {
+                "mark": "停用的",
+                "url": "https://www.douyin.com/user/MS4wOFF",
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": False,
+            },
+        ]
+        rows = core.list_saved_accounts()
+        assert [r["mark"] for r in rows] == ["老账号", "停用的"]
+        assert rows[1]["enable"] is False
+
+        # 再保存一个新账号，老账号的 tab/earliest 原样保留
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account("https://www.douyin.com/user/MS4wNEW"),
+        )
+        saved = app.settings.data["accounts_urls"]
+        assert len(saved) == 3
+        assert saved[0]["tab"] == "post"
+        assert saved[0]["earliest"] == "2024-01-01"
+
+        # 删掉老账号，其余不动
+        submit_and_wait(
+            core, "删除保存的账号",
+            lambda: core.job_delete_saved_account(
+                "https://www.douyin.com/user/MS4wOLD"
+            ),
+        )
+        assert [r["mark"] for r in core.list_saved_accounts()] == ["停用的", ""]
     finally:
         core.shutdown()

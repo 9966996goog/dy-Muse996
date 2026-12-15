@@ -20,6 +20,7 @@ Volume；旧版在 exe 旁边生成的 Volume 会自动搬/合并过去，
 
 import asyncio
 import queue
+import re
 import threading
 from pathlib import Path
 from time import localtime, strftime
@@ -28,7 +29,13 @@ from ..interface import API, CollectsMix
 from ..translation import _
 from .main_terminal import TikTok
 
-__all__ = ["ClickCore", "GuiConsole", "run_click", "parse_links_text"]
+__all__ = [
+    "ClickCore",
+    "GuiConsole",
+    "run_click",
+    "parse_links_text",
+    "extract_account_url",
+]
 
 # 下载规则的键（与原版「下载规则设置」完全一致）
 RULE_BOOL_KEYS = (
@@ -57,6 +64,29 @@ def parse_links_text(text: str) -> str:
     """粘贴进来的整段分享文字原样交给原版链接提取器处理，
     这里只去掉首尾空白（原版在命令窗口里输入的也是整段文字）。"""
     return (text or "").strip()
+
+
+_URL_RE = re.compile(r"https?://[^\s，。；、）)】》\"'<>]+")
+_USER_ID_RE = re.compile(r"/user/([A-Za-z0-9_\-]+)")
+
+
+def extract_account_url(text: str) -> str:
+    """从粘贴内容里认出账号主页链接：整段分享文字里把链接
+    抠出来存，免得把一整段话存进设置文件。认不出链接时
+    返回空字符串。"""
+    match = _URL_RE.search(text or "")
+    if not match:
+        return ""
+    return match.group(0).rstrip(".,;:!?。，；：！？、")
+
+
+def _account_key(url: str) -> str:
+    """判重用的键：主页链接里的账号 ID 优先（带不带参数、
+    末尾斜杠都算同一个账号），没有 ID 就用链接本身。"""
+    match = _USER_ID_RE.search(url or "")
+    if match:
+        return f"user:{match.group(1)}"
+    return (url or "").strip().rstrip("/").lower()
 
 
 def _plain(args) -> str:
@@ -307,7 +337,104 @@ class ClickCore:
 
     async def job_account_saved(self) -> None:
         # 原版「使用 accounts_urls 参数的账号链接」
+        if not any(row["enable"] for row in self.list_saved_accounts()):
+            self.log(
+                "还没有保存账号。先去「保存账号」页粘贴主播主页链接，"
+                "点「保存账号」存好，再回来点开始。"
+            )
+            return
         await self.engine.account_detail_batch()
+
+    # ---------- 保存账号（原版 accounts_urls，点选管理） ----------
+
+    def list_saved_accounts(self) -> list[dict]:
+        """列出设置文件里已保存的账号（包括以前手改设置文件
+        存的）。默认那条空链接不算。"""
+        data = self.app.settings.read()
+        rows = []
+        for item in data.get("accounts_urls") or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            rows.append(
+                {
+                    "mark": str(item.get("mark") or "").strip(),
+                    "url": url,
+                    "enable": bool(item.get("enable", True)),
+                }
+            )
+        return rows
+
+    async def job_save_account(self, text: str, mark: str = "") -> None:
+        url = extract_account_url(text)
+        if not url:
+            self.log("没认出链接。把主播主页链接粘贴进来，再点「保存账号」。")
+            return
+        data = self.app.settings.read()
+        accounts = [
+            item
+            for item in (data.get("accounts_urls") or [])
+            if isinstance(item, dict) and str(item.get("url") or "").strip()
+        ]
+        key = _account_key(url)
+        for item in accounts:
+            if _account_key(str(item.get("url") or "")) == key:
+                name = str(item.get("mark") or "").strip()
+                self.log(
+                    f"这个账号已经保存过了{f'（备注：{name}）' if name else ''}，"
+                    "不用重复保存。"
+                )
+                return
+        accounts.append(
+            {
+                "mark": (mark or "").strip(),
+                "url": url,
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": True,
+            }
+        )
+        data["accounts_urls"] = accounts
+        self.app.settings.update(data)
+        await self._refresh_engine()
+        self._emit("saved_accounts", self.list_saved_accounts())
+        name = (mark or "").strip()
+        self.log(
+            f"已保存账号{f'「{name}」' if name else ''}，现在共保存了 "
+            f"{len(accounts)} 个。以后在「下载」页选「用已保存的账号」"
+            "点开始，就一键更新全部。"
+        )
+
+    async def job_delete_saved_account(self, url: str) -> None:
+        data = self.app.settings.read()
+        accounts = data.get("accounts_urls") or []
+        kept = []
+        removed = None
+        for item in accounts:
+            if (
+                removed is None
+                and isinstance(item, dict)
+                and str(item.get("url") or "").strip() == (url or "").strip()
+            ):
+                removed = item
+                continue
+            kept.append(item)
+        if removed is None:
+            self.log("这个账号已经不在保存列表里了。")
+            self._emit("saved_accounts", self.list_saved_accounts())
+            return
+        data["accounts_urls"] = kept
+        self.app.settings.update(data)
+        await self._refresh_engine()
+        self._emit("saved_accounts", self.list_saved_accounts())
+        name = str(removed.get("mark") or "").strip()
+        self.log(
+            f"已删除保存的账号{f'「{name}」' if name else ''}，"
+            "已经下载好的作品不会受影响。"
+        )
 
     async def job_account_txt(self, path: str) -> None:
         text = self._read_txt(path)
@@ -821,7 +948,8 @@ def run_click(core: ClickCore | None = None) -> None:
             file_row.pack(fill="x", padx=10, pady=(6, 0), before=action_row)
         elif source == "saved":
             saved_hint.configure(
-                text="用设置文件里已保存的账号链接，点「开始」就下载。"
+                text="下载「保存账号」页里存好的全部账号，点「开始」就一键更新，"
+                "下过的自动跳过。"
                 if func == "account"
                 else "用设置文件里已保存的合集链接，点「开始」就下载。"
             )
@@ -886,7 +1014,133 @@ def run_click(core: ClickCore | None = None) -> None:
     btn_start.configure(command=start_job)
     btn_stop.configure(command=core.stop)
 
-    # ---------- 页 2：设置 ----------
+
+    # ---------- 页 2：保存账号 ----------
+    page_saved = ttk.Frame(notebook)
+    notebook.add(page_saved, text="保存账号")
+    ttk.Label(
+        page_saved,
+        text="把常看的主播存下来，以后在「下载」页选「用已保存的账号」"
+        "点开始，就一键更新全部，下过的自动跳过。",
+        style="Sub.TLabel",
+        wraplength=700,
+    ).pack(anchor="w", padx=12, pady=(12, 6))
+
+    saved_link_row = ttk.Frame(page_saved)
+    saved_link_row.pack(fill="x", padx=12)
+    ttk.Label(saved_link_row, text="主页链接：").pack(side="left")
+    saved_link_var = tk.StringVar()
+    saved_link_entry = ttk.Entry(saved_link_row, textvariable=saved_link_var)
+    saved_link_entry.pack(side="left", fill="x", expand=True)
+    ttk.Button(
+        saved_link_row, text="粘贴", command=lambda: paste_into(saved_link_entry)
+    ).pack(side="left", padx=(6, 0))
+    ttk.Button(
+        saved_link_row, text="清空", command=lambda: saved_link_var.set("")
+    ).pack(side="left", padx=(6, 0))
+    add_context_menu(saved_link_entry, paste=lambda: paste_into(saved_link_entry))
+    ttk.Label(
+        page_saved,
+        text="整段分享文字也可以粘贴，会自动认出里面的链接。",
+        style="Sub.TLabel",
+    ).pack(anchor="w", padx=12, pady=(2, 6))
+
+    saved_mark_row = ttk.Frame(page_saved)
+    saved_mark_row.pack(fill="x", padx=12)
+    ttk.Label(saved_mark_row, text="备注名（可不填）：").pack(side="left")
+    saved_mark_var = tk.StringVar()
+    saved_mark_entry = ttk.Entry(saved_mark_row, textvariable=saved_mark_var, width=24)
+    saved_mark_entry.pack(side="left")
+    add_context_menu(saved_mark_entry, paste=lambda: paste_into(saved_mark_entry))
+
+    def save_account() -> None:
+        text = saved_link_var.get()
+        mark = saved_mark_var.get()
+        ok, error = core.submit(
+            "保存账号", lambda: core.job_save_account(text, mark)
+        )
+        if not ok:
+            messagebox.showwarning("暂时不能保存", error, parent=root)
+            return
+        saved_link_var.set("")
+        saved_mark_var.set("")
+        notebook.select(page)
+
+    ttk.Button(
+        saved_mark_row, text="保存账号", style="Blue.TButton", command=save_account
+    ).pack(side="left", padx=(10, 0))
+
+    saved_tree = ttk.Treeview(
+        page_saved, columns=("mark", "url", "state"), show="headings", height=7
+    )
+    saved_tree.heading("mark", text="备注名")
+    saved_tree.heading("url", text="主页链接")
+    saved_tree.heading("state", text="状态")
+    saved_tree.column("mark", width=150)
+    saved_tree.column("url", width=430)
+    saved_tree.column("state", width=90, anchor="center")
+    saved_tree.pack(fill="both", expand=True, padx=12, pady=(10, 0))
+    saved_rows: list[dict] = []
+    saved_feedback = tk.StringVar(value="还没有保存账号")
+    saved_bottom = ttk.Frame(page_saved)
+    saved_bottom.pack(fill="x", padx=12, pady=10)
+    ttk.Label(saved_bottom, textvariable=saved_feedback, style="Sub.TLabel").pack(
+        side="left"
+    )
+
+    def fill_saved_accounts(rows) -> None:
+        saved_rows.clear()
+        saved_rows.extend(rows)
+        saved_tree.delete(*saved_tree.get_children())
+        for index, row in enumerate(rows):
+            saved_tree.insert(
+                "", "end", iid=str(index),
+                values=(
+                    row["mark"] or "（没填备注）",
+                    row["url"],
+                    "会下载" if row["enable"] else "已停用",
+                ),
+            )
+        saved_feedback.set(
+            f"共保存了 {len(rows)} 个账号" if rows else "还没有保存账号"
+        )
+
+    def refresh_saved_accounts() -> None:
+        if not core.ready:
+            return
+        try:
+            fill_saved_accounts(core.list_saved_accounts())
+        except Exception:
+            pass
+
+    def delete_saved_account() -> None:
+        selection = saved_tree.selection()
+        if not selection:
+            saved_feedback.set("先在列表里点一下要删除的账号")
+            return
+        row = saved_rows[int(selection[0])]
+        name = row["mark"] or row["url"]
+        if not messagebox.askyesno(
+            "删除保存的账号",
+            f"确定把「{name}」从保存列表里删掉吗？\n"
+            "已经下载好的作品不会受影响。",
+            parent=root,
+        ):
+            return
+        ok, error = core.submit(
+            "删除保存的账号",
+            lambda: core.job_delete_saved_account(row["url"]),
+        )
+        if not ok:
+            messagebox.showwarning("暂时不能删除", error, parent=root)
+            return
+        notebook.select(page)
+
+    ttk.Button(
+        saved_bottom, text="删除选中的账号", command=delete_saved_account
+    ).pack(side="right")
+
+    # ---------- 页 3：设置 ----------
     page_set = ttk.Frame(notebook)
     notebook.add(page_set, text="设置")
 
@@ -998,7 +1252,7 @@ def run_click(core: ClickCore | None = None) -> None:
         anchor="w", padx=12
     )
 
-    # ---------- 页 3：下载记录 ----------
+    # ---------- 页 4：下载记录 ----------
     page_rec = ttk.Frame(notebook)
     notebook.add(page_rec, text="下载记录")
     search_row = ttk.Frame(page_rec)
@@ -1100,14 +1354,16 @@ def run_click(core: ClickCore | None = None) -> None:
     ttk.Button(rec_row, text="删除选中作者的记录", command=delete_selected).pack(
         side="right"
     )
-    notebook.bind(
-        "<<NotebookTabChanged>>",
-        lambda _e: refresh_authors()
-        if notebook.index(notebook.select()) == 2
-        else None,
-    )
+    def on_tab_changed(_event) -> None:
+        index = notebook.index(notebook.select())
+        if index == 1:
+            refresh_saved_accounts()
+        elif index == 3:
+            refresh_authors()
 
-    # ---------- 页 4：下载规则 ----------
+    notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
+
+    # ---------- 页 5：下载规则 ----------
     page_rules = ttk.Frame(notebook)
     notebook.add(page_rules, text="下载规则")
     threshold_var = tk.IntVar(value=2)
@@ -1273,6 +1529,7 @@ def run_click(core: ClickCore | None = None) -> None:
         logger_label.set(f"运行日志：{'开' if status['logger'] else '关'}")
         download_dir["path"] = status["root"]
         dir_var.set(f"下载目录：{status['root']}")
+        refresh_saved_accounts()
         if not rules_filled["value"]:
             rules_filled["value"] = True
             fill_rules()
@@ -1291,6 +1548,8 @@ def run_click(core: ClickCore | None = None) -> None:
                         job_var.set("点「开始」下载")
                 elif kind == "authors":
                     fill_authors(payload)
+                elif kind == "saved_accounts":
+                    fill_saved_accounts(payload)
                 elif kind == "job":
                     running, title = payload
                     btn_start.configure(state="disabled" if running else "normal")
