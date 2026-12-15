@@ -30,9 +30,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install aiofiles aiosqlite curl-cffi emoji pydantic rich
           pip install pyinstaller
-          pip install customtkinter pillow av sounddevice
+          pip install customtkinter
 
-      # av + sounddevice 是软件内视频预览播放器（带声音、能暂停）
+      # 预览已去掉，不再带 av/sounddevice 解码库，体积回到 31MB 左右
       - name: 打包单文件 exe
         shell: pwsh
         run: |
@@ -43,8 +43,6 @@ jobs:
             --add-data "locale;locale" `
             --collect-all curl_cffi `
             --collect-all customtkinter `
-            --collect-all av `
-            --collect-all sounddevice `
             --exclude-module fastapi `
             --exclude-module uvicorn `
             --exclude-module starlette `

@@ -64,7 +64,7 @@ class GuiBackend:
         # 界面只显示已加载个数，不编假总数。
         url = (url or "").strip()
         if not url:
-            raise GuiError("先把主播主页链接粘贴进来，再点加载作品。")
+            raise GuiError("先把主播主页链接粘贴进来，再点开始下载。")
         sec_user_id = await self.tik.check_sec_user_id(url)
         if not sec_user_id:
             raise GuiError("没认出这个主页链接，检查一下链接对不对。")
@@ -103,7 +103,7 @@ class GuiBackend:
         )
         if not works:
             raise GuiError(
-                "没加载到作品。可能是这个主播没有作品，或者 Cookie 没登录好，"
+                "没找到作品。可能是这个主播没有作品，或者 Cookie 没登录好，"
                 "去设置里看看 Cookie。"
             )
         works = list(works)
