@@ -233,12 +233,12 @@ class FakeApp:
         self.console.info("当前已是最新正式版")
 
 
-def make_core(monkeypatch, disclaimer=1):
+def make_core(monkeypatch, disclaimer=1, cookie_recoverer=None):
     monkeypatch.setattr(main_click, "TikTok", FakeEngine)
     FakeEngine.instances.clear()
     FakeEngine.nickname = ""
     app = FakeApp(disclaimer=disclaimer)
-    core = ClickCore(app_factory=lambda: app)
+    core = ClickCore(app_factory=lambda: app, cookie_recoverer=cookie_recoverer)
     core.start()
     return core, app
 
@@ -900,5 +900,41 @@ def test_mix_saved_empty_gives_plain_hint(monkeypatch):
         assert any("没有完成" in line for line in logs)
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert ("mix_saved",) not in all_calls
+    finally:
+        core.shutdown()
+
+
+def test_build_label_and_manual_recover_cookie(monkeypatch):
+    assert main_click.BUILD_LABEL == "12月15日版"
+    calls = []
+
+    def recoverer():
+        calls.append(1)
+        if len(calls) == 1:
+            return {"found": True, "already_valid": False}
+        return {
+            "found": False,
+            "already_valid": False,
+            "diagnostic_path": "C:/桌面/抖音下载器点击版/Cookie诊断日志.txt",
+        }
+
+    core, app = make_core(monkeypatch, cookie_recoverer=recoverer)
+    try:
+        _status, seen = wait_event(core, "ready")
+        logs = [payload for kind, payload in seen if kind == "log"]
+        assert any("12月15日版" in line for line in logs)
+        checked_before = app.checked_settings
+        logs = submit_and_wait(
+            core, "自动找回 Cookie", core.job_recover_cookie
+        )
+        assert any("补上了" in line for line in logs + drain_logs(core))
+        # 补上后重读设置，马上生效
+        assert app.checked_settings > checked_before
+        logs = submit_and_wait(
+            core, "自动找回 Cookie", core.job_recover_cookie
+        )
+        all_logs = logs + drain_logs(core)
+        assert any("没找到现成 Cookie" in line for line in all_logs)
+        assert any("Cookie诊断日志.txt" in line for line in all_logs)
     finally:
         core.shutdown()

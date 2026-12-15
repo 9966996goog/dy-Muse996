@@ -38,6 +38,10 @@ __all__ = [
     "extract_account_url",
 ]
 
+# 构建标识：窗口标题和启动日志都带上，用户一眼能确认
+# 开的是不是最新版，不会跟旧 exe 混淆
+BUILD_LABEL = "12月15日版"
+
 # 下载规则的键（与原版「下载规则设置」完全一致）
 RULE_BOOL_KEYS = (
     "live_folder_music",
@@ -146,9 +150,11 @@ class ClickCore:
     事件循环里执行，与原版终端模式共用同一套对象归属。
     """
 
-    def __init__(self, app_factory=None):
+    def __init__(self, app_factory=None, cookie_recoverer=None):
         # 测试注入点：替换真实 app 构造方式，生产环境为 None
         self._app_factory = app_factory
+        # 测试注入点：替换「自动找回 Cookie」的搜索实现
+        self._cookie_recoverer = cookie_recoverer
         self.events: queue.Queue = queue.Queue()
         self.app = None
         self.engine = None
@@ -233,7 +239,22 @@ class ClickCore:
             await self._skip_disclaimer()
             self._build_engine()
             self.ready = True
-            self.log("准备好了。粘贴链接点「开始」就能下载。")
+            self.log(
+                f"准备好了（{BUILD_LABEL}）。粘贴链接点「开始」就能下载。"
+            )
+            try:
+                from ..app_paths import last_cookie_result
+
+                cookie_result = last_cookie_result() or {}
+            except Exception:
+                cookie_result = {}
+            if cookie_result.get("found"):
+                self.log("Cookie 已自动补上，不用重新填。")
+            elif not self.app.parameter.cookie_state:
+                self.log(
+                    "还没找到现成 Cookie。去「设置」页点"
+                    "「自动找回 Cookie」，或粘贴后保存。"
+                )
             self._emit("ready", self.status())
             # 等窗口关闭信号；任务由 submit() 往这个循环里投递
             while not self._shutdown.is_set():
@@ -280,11 +301,9 @@ class ClickCore:
         download_dir = parameter.root.joinpath(parameter.folder_name)
         return {
             "cookie_state": bool(parameter.cookie_state),
-            "cookie_saved": bool(
-                parameter.cookie_state
-                or getattr(parameter, "cookie_dict", None)
-                or str(getattr(parameter, "cookie_str", "") or "").strip()
-            ),
+            # 只认带 sessionid_ss 的：残缺 Cookie 显示“已保存”
+            # 会误导用户，下载时又提示未登录
+            "cookie_saved": bool(parameter.cookie_state),
             "root": str(download_dir),
             "record": bool(self.app.config.get("Record")),
             "logger": bool(self.app.config.get("Logger")),
@@ -927,6 +946,36 @@ class ClickCore:
         self.feedback("settings", message)
         return False
 
+    async def job_recover_cookie(self) -> bool:
+        """「自动找回 Cookie」：重新搜索旧文件夹并补，结果
+        直接显示在设置页。补上了就重读设置马上生效。"""
+        try:
+            if self._cookie_recoverer is not None:
+                result = self._cookie_recoverer()
+            else:
+                from ..app_paths import recover_cookie
+
+                result = recover_cookie()
+        except Exception as error:  # noqa: BLE001 - 结果要显示给用户
+            message = f"自动找回出错：{error}"
+            self.log(message)
+            self.feedback("settings", message)
+            return False
+        result = result or {}
+        if result.get("found"):
+            await self._refresh_engine()
+            message = "找到现成 Cookie 并补上了，不用重新填。"
+        elif result.get("already_valid"):
+            message = "Cookie 已经保存好了，不用重新填。"
+        else:
+            diagnostic = result.get("diagnostic_path") or ""
+            message = "没找到现成 Cookie。"
+            if diagnostic:
+                message += f"诊断日志在：{diagnostic}，把这个文件发回来能定位。"
+        self.log(message)
+        self.feedback("settings", message)
+        return bool(result.get("found") or result.get("already_valid"))
+
     async def job_toggle(self, key: str, name: str = "") -> bool:
         # 原版主菜单的开/关切换：改配置、重读设置、立即生效
         await self.app.change_config(key)
@@ -1094,7 +1143,7 @@ def run_click(core: ClickCore | None = None) -> None:
     core = core or ClickCore()
 
     root = tk.Tk()
-    root.title("抖音下载器 v5.8.1003 点击版")
+    root.title(f"抖音下载器 v5.8.1003 点击版（{BUILD_LABEL}）")
     width, height = 760, 520
     root.geometry(f"{width}x{height}")
     root.minsize(640, 460)
@@ -1556,8 +1605,9 @@ def run_click(core: ClickCore | None = None) -> None:
     )
     ttk.Label(
         page_set,
-        text="下面这个框平时不用管。只有要换新的 Cookie 时，才从浏览器复制后"
-        "点「从剪贴板粘贴」，再点「保存 Cookie」。",
+        text="下面这个框平时不用管。Cookie 没补上时先点「自动找回 Cookie」；"
+        "只有要换新的 Cookie 时，才从浏览器复制后点「从剪贴板粘贴」，"
+        "再点「保存 Cookie」。",
         style="Sub.TLabel",
         wraplength=700,
     ).pack(anchor="w", padx=12)
@@ -1588,7 +1638,19 @@ def run_click(core: ClickCore | None = None) -> None:
     ttk.Button(cookie_row, text="从剪贴板粘贴", command=paste_cookie).pack(side="left")
     btn_save_cookie = ttk.Button(cookie_row, text="保存 Cookie", command=save_cookie)
     btn_save_cookie.pack(side="left", padx=8)
-    busy_widgets.append(btn_save_cookie)
+
+    def recover_cookie_click() -> None:
+        ok, error = core.submit(
+            "自动找回 Cookie", lambda: core.job_recover_cookie()
+        )
+        if not ok:
+            messagebox.showwarning("暂时不能找回", error, parent=root)
+
+    btn_recover_cookie = ttk.Button(
+        cookie_row, text="自动找回 Cookie", command=recover_cookie_click
+    )
+    btn_recover_cookie.pack(side="left")
+    busy_widgets.extend([btn_save_cookie, btn_recover_cookie])
     settings_feedback_var = tk.StringVar(value="")
     ttk.Label(
         page_set, textvariable=settings_feedback_var, style="Sub.TLabel"

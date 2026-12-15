@@ -66,24 +66,33 @@ jobs:
           # 预置用户实测的坑：点击版已有空 Cookie 设置（旧版打开
           # 时建的），主聊天版有 Cookie、下载目录设置和下载记录
           New-Item -ItemType Directory -Force (Join-Path $clickHome "Volume") | Out-Null
-          '{"cookie": "", "cookie_tiktok": "", "root": "C:/click-own"}' | Set-Content (Join-Path $clickHome "Volume/settings.json") -Encoding UTF8
+          '{"cookie": {"foo": "bar"}, "cookie_tiktok": "", "root": "C:/click-own"}' | Set-Content (Join-Path $clickHome "Volume/settings.json") -Encoding UTF8
           New-Item -ItemType Directory -Force (Join-Path $mainHome "Volume") | Out-Null
-          '{"cookie": "smoke_cookie=1", "root": "C:/should-not-copy"}' | Set-Content (Join-Path $mainHome "Volume/settings.json") -Encoding UTF8
+          '{"cookie": "sessionid_ss=smoke-secret", "root": "C:/should-not-copy"}' | Set-Content (Join-Path $mainHome "Volume/settings.json") -Encoding UTF8
           "main-db" | Set-Content (Join-Path $mainHome "Volume/DouK-Downloader.db") -Encoding UTF8
-          $proc = Start-Process -FilePath "dist/抖音下载器-v1003点击版.exe" -PassThru
+          $downloadDir = Join-Path $env:USERPROFILE "Downloads"
+          New-Item -ItemType Directory -Force $downloadDir | Out-Null
+          $exeInDownloads = Join-Path $downloadDir "抖音下载器-v1003点击版.exe"
+          Copy-Item "dist/抖音下载器-v1003点击版.exe" $exeInDownloads -Force
+          $proc = Start-Process -FilePath $exeInDownloads -PassThru
           Start-Sleep -Seconds 12
           if ($proc.HasExited) {
             $log = "dist/抖音下载器-出错日志.txt"
             if (Test-Path $log) { Get-Content $log }
             throw "exe 启动后自己退出了，退出码 $($proc.ExitCode)"
           }
-          if (Test-Path "dist/Volume") { throw "exe 旁边不该再有 Volume" }
+          if (Test-Path (Join-Path $downloadDir "Volume")) { throw "exe 旁边不该再有 Volume" }
           $volume = Join-Path $clickHome "Volume"
           if (-not (Test-Path $volume)) { throw "桌面「抖音下载器点击版」里没有 Volume" }
           $settings = Get-Content (Join-Path $volume "settings.json") -Raw
-          if ($settings -notmatch "smoke_cookie=1") { throw "点击版已有空 Cookie 设置时，没从主聊天版补上 Cookie" }
+          if ($settings -notmatch "sessionid_ss=smoke-secret") { throw "点击版 Cookie 残缺时，没从主聊天版补上 Cookie" }
           if ($settings -match "should-not-copy") { throw "不该抄主聊天版的下载目录设置" }
           if ($settings -notmatch "click-own") { throw "点击版自己的下载目录设置被冲掉了" }
+          $diagnostic = Join-Path $clickHome "Cookie诊断日志.txt"
+          if (-not (Test-Path $diagnostic)) { throw "没有生成 Cookie 诊断日志" }
+          $diagnosticText = Get-Content $diagnostic -Raw
+          if ($diagnosticText -match "smoke-secret") { throw "诊断日志里不该有 Cookie 值" }
+          if ($diagnosticText -notmatch "sessionid_ss") { throw "诊断日志没记 Cookie 状态" }
           $mainDb = Get-Content (Join-Path $mainHome "Volume/DouK-Downloader.db") -Raw
           if ($mainDb -notmatch "main-db") { throw "主聊天版的下载记录被动过了" }
           Add-Type @"
@@ -117,7 +126,7 @@ jobs:
           $titles = [WinList]::TitlesFor($pids)
           Write-Host "窗口标题: $($titles -join ' | ')"
           if ($titles | Where-Object { $_ -match "免责" }) { throw "启动时弹了免责声明" }
-          if (-not ($titles | Where-Object { $_ -match "抖音下载器 v5.8.1003 点击版" })) { throw "没看到主窗口" }
+          if (-not ($titles | Where-Object { $_ -match "抖音下载器 v5.8.1003 点击版（12月15日版）" })) { throw "没看到带构建标识的主窗口" }
           Write-Host "exe 正常打开，自己一个桌面「抖音下载器点击版」文件夹，已有空 Cookie 设置也能自动补上，没弹免责声明"
           Stop-Process -Id $proc.Id -Force
 
