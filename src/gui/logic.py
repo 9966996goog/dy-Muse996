@@ -1,4 +1,4 @@
-"""GUI 纯逻辑层：分页、排序、已下载分流、串行下载状态机、设置字段。
+"""GUI 纯逻辑层：分页、排序、已下载分流、并发下载状态机、设置字段。
 
 这一层不 import Tkinter，也不 import 项目其他模块，
 所以可以在没有窗口、没有网络的环境里单独测试。
@@ -15,7 +15,7 @@ from typing import Awaitable, Callable, Iterable, Optional
 PAGE_SIZE = 20
 
 # 每条作品的状态（界面右边图标按这个显示）
-STATUS_WAIT = "wait"  # 排队等待 …… 灰色
+STATUS_WAIT = "wait"  # 还没开始下，界面右边不显示任何东西
 STATUS_DOWNLOADING = "downloading"  # 下载中 ↓ 蓝色
 STATUS_RETRYING = "retrying"  # 下载失败，正在重新下载 红色提示
 STATUS_OK = "ok"  # 下载成功 ✓ 绿色
@@ -23,7 +23,7 @@ STATUS_FAIL = "fail"  # 下载失败 × 红色
 STATUS_STOPPED = "stopped"  # 已停止 ■ 灰色
 
 STATUS_ICON = {
-    STATUS_WAIT: "…",
+    STATUS_WAIT: "",
     STATUS_DOWNLOADING: "↓",
     STATUS_RETRYING: "↻",
     STATUS_OK: "✓",
@@ -32,7 +32,7 @@ STATUS_ICON = {
 }
 
 STATUS_TEXT = {
-    STATUS_WAIT: "排队等待",
+    STATUS_WAIT: "",
     STATUS_DOWNLOADING: "下载中",
     STATUS_RETRYING: "下载失败，正在重新下载",
     STATUS_OK: "已下载",
@@ -108,7 +108,13 @@ async def split_works(
 
 
 class DownloadEngine:
-    """串行下载状态机：一条一条下，失败先重试这一条，下完才下下一个。
+    """并发下载状态机：照 1003 命令版的方式多条同时下。
+
+    命令版后端 Downloader 本来就有文件级信号量 MAX_WORKERS=4，
+    命令版把全部作品的任务一起丢进去，所以是 4 个文件同时下。
+    界面版之前一条一条串行喂，等于把并发关了，速度差几倍。
+    这里同时跑 concurrency 个作品（默认 4，和命令版一致），
+    每个作品内部的文件仍受后端信号量管着，不会把老电脑压垮。
 
     download_one(work)：真正下载一个作品的协程（GUI 层接 Downloader）。
     is_downloaded(work)：查记录判断这个作品到底下好没有的协程。
@@ -123,15 +129,18 @@ class DownloadEngine:
         is_downloaded: Callable[[dict], Awaitable[bool]],
         on_event: Optional[Callable[[dict], None]] = None,
         retries: int = 1,
+        concurrency: int = 4,
     ):
         self._download_one = download_one
         self._is_downloaded = is_downloaded
         self._on_event = on_event or (lambda event: None)
         self.retries = max(int(retries), 0)
+        self.concurrency = max(int(concurrency), 1)
         self.status: dict[str, str] = {}
         self._stop_requested = False
         self._task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._children: set[asyncio.Task] = set()
 
     # ---------- 停止 ----------
     def request_stop(self) -> None:
@@ -157,13 +166,46 @@ class DownloadEngine:
         await self._download_one(work)
         return bool(await self._is_downloaded(work))
 
+    async def _run_one(self, work, semaphore, todo, done, summary) -> None:
+        async with semaphore:
+            if self._stop_requested:
+                return
+            success = False
+            for attempt in range(self.retries + 1):
+                self._set_status(
+                    work,
+                    STATUS_DOWNLOADING if attempt == 0 else STATUS_RETRYING,
+                    attempt,
+                )
+                try:
+                    success = await self._try_once(work)
+                except asyncio.CancelledError:
+                    self._set_status(work, STATUS_STOPPED, attempt)
+                    raise
+                except Exception:
+                    success = False
+                if success or self._stop_requested:
+                    break
+            if success:
+                if work in todo:
+                    todo.remove(work)
+                done.append(work)
+                done.sort(key=_timestamp, reverse=True)
+                self._set_status(work, STATUS_OK)
+                summary["ok"] += 1
+            elif self._stop_requested:
+                self._set_status(work, STATUS_STOPPED)
+            else:
+                self._set_status(work, STATUS_FAIL)
+                summary["fail"] += 1
+
     # ---------- 主流程 ----------
     async def run(
         self,
         todo: list[dict],
         done: list[dict],
     ) -> dict:
-        """下载 todo 里的全部作品（就地修改两个列表：下完的从 todo 挪到 done）。
+        """并发下载 todo 里的全部作品（就地修改两个列表）。
 
         返回小结 {"ok": 成功数, "fail": 失败数, "stopped": 是否被停止,
                   "remaining": 还留在未下载里的数量}。
@@ -174,45 +216,24 @@ class DownloadEngine:
         self._task = asyncio.current_task()
         self._loop = asyncio.get_running_loop()
         summary = {"ok": 0, "fail": 0, "stopped": False, "remaining": len(todo)}
+        semaphore = asyncio.Semaphore(self.concurrency)
+        children = [
+            asyncio.create_task(self._run_one(work, semaphore, todo, done, summary))
+            for work in list(todo)
+        ]
+        self._children = set(children)
         try:
-            for work in list(todo):
-                if self._stop_requested:
-                    summary["stopped"] = True
-                    break
-                work_id = str(work.get("id") or "")
-                success = False
-                for attempt in range(self.retries + 1):
-                    self._set_status(
-                        work,
-                        STATUS_DOWNLOADING if attempt == 0 else STATUS_RETRYING,
-                        attempt,
-                    )
-                    try:
-                        success = await self._try_once(work)
-                    except asyncio.CancelledError:
-                        self._set_status(work, STATUS_STOPPED, attempt)
-                        summary["stopped"] = True
-                        return self._finish(summary, todo)
-                    except Exception:
-                        success = False
-                    if success or self._stop_requested:
-                        break
-                if success:
-                    todo.remove(work)
-                    done.append(work)
-                    # 已完成列表也保持从最新到最旧
-                    done.sort(key=_timestamp, reverse=True)
-                    self._set_status(work, STATUS_OK)
-                    summary["ok"] += 1
-                elif self._stop_requested:
-                    self._set_status(work, STATUS_STOPPED)
-                    summary["stopped"] = True
-                    break
-                else:
-                    self._set_status(work, STATUS_FAIL)
-                    summary["fail"] += 1
+            await asyncio.gather(*children)
+        except asyncio.CancelledError:
+            summary["stopped"] = True
+            for child in children:
+                child.cancel()
+            await asyncio.gather(*children, return_exceptions=True)
         finally:
+            self._children = set()
             self._task = None
+        if self._stop_requested:
+            summary["stopped"] = True
         return self._finish(summary, todo)
 
     def _finish(self, summary: dict, todo: list[dict]) -> dict:

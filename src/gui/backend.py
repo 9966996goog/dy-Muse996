@@ -7,8 +7,9 @@
   deal_account_detail(api=True)。注意：api=True 时 _batch_process_detail
   只做 Extractor 清洗就返回数据，不会下载；严禁改用不带 source/api 的
   默认调用，那条路会连下载一起做。
-- 下载照报告的串行方案：GUI 层一条一条 Downloader.run([item], "batch")，
-  每条回来查 is_downloaded 判成败（见 logic.DownloadEngine）。
+- 下载照 1003 命令版并发：GUI 层同时跑 4 个作品（logic.DownloadEngine），
+  每个作品走 Downloader.run([item])，回来查 is_downloaded 判成败。
+  后端文件级信号量 MAX_WORKERS=4 仍然管着同时写盘的文件数。
 """
 
 from __future__ import annotations
