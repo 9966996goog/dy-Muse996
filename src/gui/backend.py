@@ -59,10 +59,69 @@ class GuiBackend:
         self.tik = TikTok(self.app.parameter, self.app.database, server_mode=True)
 
     # ---------- 加载作品 ----------
+    @staticmethod
+    def _display_work(raw: dict) -> dict:
+        """把接口原始作品转成列表显示用的样子（只为边加载边显示）。
+
+        真正下载用的还是加载完后清洗好的那份，这里只取标题、日期、
+        类型、封面这些显示字段，字段拿不到就空着，不挡加载。
+        """
+        import datetime
+
+        raw = raw or {}
+        images = raw.get("images") or []
+        video = raw.get("video") or {}
+        author = raw.get("author") or {}
+        timestamp = raw.get("create_time") or 0
+        try:
+            create_time = (
+                datetime.datetime.fromtimestamp(int(timestamp)).strftime(
+                    "%Y-%m-%d %H:%M"
+                )
+                if int(timestamp)
+                else ""
+            )
+        except (TypeError, ValueError, OSError):
+            create_time = ""
+            timestamp = 0
+        cover = ""
+        downloads: list[str] = []
+        if images:
+            type_ = "图集"
+            for image in images:
+                urls = (image or {}).get("url_list") or []
+                if urls:
+                    downloads.append(str(urls[0]))
+            cover = downloads[0] if downloads else ""
+        else:
+            type_ = "视频"
+            urls = ((video.get("cover") or {}).get("url_list")) or []
+            cover = str(urls[0]) if urls else ""
+        duration = ""
+        try:
+            seconds = int(video.get("duration") or 0) // 1000
+            if seconds:
+                duration = f"{seconds // 60:02d}:{seconds % 60:02d}"
+        except (TypeError, ValueError):
+            duration = ""
+        return {
+            "id": str(raw.get("aweme_id") or ""),
+            "desc": str(raw.get("desc") or ""),
+            "type": type_,
+            "create_time": create_time,
+            "create_timestamp": int(timestamp or 0),
+            "duration": duration,
+            "downloads": downloads,
+            "static_cover": cover,
+            "nickname": str(author.get("nickname") or ""),
+            "uid": str(author.get("uid") or ""),
+        }
+
     async def load_works(self, url: str, on_progress=None) -> list[dict]:
-        # on_progress(已加载个数, 总数或None)：后端每拉完一页就回调，
-        # 界面靠它实时报数。总数来自账号信息的 aweme_count，拿不到就传 None，
-        # 界面只显示已加载个数，不编假总数。
+        # on_progress(已加载个数, 总数或None, 这一页的显示用作品)：
+        # 后端每拉完一页就回调，界面边加载边把作品显示进列表，
+        # 不用等全部拉完。总数来自账号信息的 aweme_count，
+        # 拿不到就传 None，界面只显示已加载个数，不编假总数。
         url = (url or "").strip()
         if not url:
             raise GuiError("先把主播主页链接粘贴进来，再点开始下载。")
@@ -88,12 +147,17 @@ class GuiBackend:
                 total = count
         except (TypeError, ValueError):
             total = None
+        self.author_name = (info or {}).get("nickname") or ""
+        self.author_uid = (info or {}).get("uid") or ""
         if on_progress is not None:
-            on_progress(0, total)
+            on_progress(0, total, [])
 
-        def _page(loaded: int) -> None:
+        def _page(loaded: int, new_raw: list | None = None) -> None:
             if on_progress is not None:
-                on_progress(loaded, total)
+                page_works = [
+                    self._display_work(item) for item in (new_raw or [])
+                ]
+                on_progress(loaded, total, page_works)
 
         works = await self.tik.deal_account_detail(
             0,
@@ -109,7 +173,7 @@ class GuiBackend:
             )
         works = list(works)
         if on_progress is not None:
-            on_progress(len(works), total)
+            on_progress(len(works), total, [])
         first = works[0]
         self.author_name = (
             (info or {}).get("nickname") or first.get("nickname") or ""

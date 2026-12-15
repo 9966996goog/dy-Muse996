@@ -139,10 +139,17 @@ class Account(API):
         *args,
         **kwargs,
     ):
+        seen = 0
+
         async def page_done():
+            nonlocal seen
             await (callback or self.early_stop)()
             if self.on_progress is not None:
-                self.on_progress(len(self.response))
+                # 把这一页新拉到的原始作品一起递出去，界面边加载边显示，
+                # 不用等全部拉完才冒出来
+                new_items = list(self.response[seen:])
+                seen = len(self.response)
+                self.on_progress(len(self.response), new_items)
 
         await super().run_batch(
             data_key,

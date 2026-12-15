@@ -30,7 +30,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install aiofiles aiosqlite curl-cffi emoji pydantic rich
           pip install pyinstaller
-          pip install customtkinter
+          pip install customtkinter pillow
 
       # 界面用 CustomTkinter：干净中性配色它足够，体积小、启动快，
       # 对老电脑友好（Qt 版要 48MB，弃用）。
