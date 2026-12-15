@@ -508,7 +508,7 @@ def test_saved_accounts_save_dedupe_delete_and_download(monkeypatch):
             ),
         )
         assert len(app.settings.data["accounts_urls"]) == 1
-        assert any("已经保存过了" in line for line in logs + drain_logs(core))
+        assert any("已保存过" in line for line in logs + drain_logs(core))
 
         # 没链接的文字不存
         submit_and_wait(
@@ -684,7 +684,8 @@ def test_paste_account_download_auto_saves_account(monkeypatch):
                 "enable": True,
             }
         ]
-        assert any("已自动保存" in line for line in logs + drain_logs(core))
+        assert any("已保存主播" in line for line in logs + drain_logs(core))
+        assert not any("一键更新" in line for line in logs + drain_logs(core))
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert any(c[0] == "account_handle" for c in all_calls)
 
@@ -698,7 +699,7 @@ def test_paste_account_download_auto_saves_account(monkeypatch):
         )
         assert len(app.settings.data["accounts_urls"]) == 1
         assert any(
-            "已经在保存列表里" in line for line in logs + drain_logs(core)
+            "已保存过" in line for line in logs + drain_logs(core)
         )
 
         # 自动保存的账号能在保存页点选删掉
@@ -1139,6 +1140,30 @@ def test_skipped_works_not_logged_one_by_one():
     console.print("【视频】某作品 文件下载成功")
     console.print("跳过已下载：视频 48 个")
     assert len(lines) == 2
+
+
+def test_log_wording_not_nagging():
+    # 说明书式提示不进日志；汇总说人话
+    lines = []
+    console = main_click.GuiConsole(SimpleNamespace(log=lines.append))
+    for nag in (
+        "创建默认配置文件 settings.json 成功！",
+        "请参考项目文档的快速入门部分，设置 Cookie 后重新运行程序！",
+        "建议根据实际使用需求修改配置文件 settings.json！",
+        "配置文件 cookie 参数未设置，抖音平台功能可能无法正常使用",
+        "当前 抖音 Cookie 已登录",
+        "写入 抖音 Cookie 成功！",
+        "开始提取作品数据",
+        "筛选处理后作品数量: 55",
+    ):
+        console.print(nag)
+    assert lines == []
+    console.print("主播：绿小林子")
+    console.print("下载了：视频 175 个、图集 1 个、实况 1 个")
+    assert lines == [
+        "主播：绿小林子",
+        "下载了：视频 175 个、图集 1 个、实况 1 个",
+    ]
 
 
 def test_window_size_clamped_to_screen():

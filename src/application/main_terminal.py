@@ -712,6 +712,7 @@ class TikTok:
             id_,
             name,
             mark,
+            mode,
         )
         prefix = self._generate_prefix(mode)
         suffix = self._generate_suffix(mode)
@@ -805,14 +806,11 @@ class TikTok:
         id_: str,
         name: str,
         mark: str,
+        mode: str = "",
     ) -> None:
-        self.logger.info(
-            _("昵称/标题：{name}；标识：{mark}；ID：{id}").format(
-                name=name,
-                mark=mark,
-                id=id_,
-            ),
-        )
+        # 说人话：就报是谁，不报标识和 ID 那套内部字段
+        label = _("合集") if mode in {"mix", "collects"} else _("主播")
+        self.logger.info(f"{label}：{name or mark}")
 
     async def download_detail_batch(
         self,

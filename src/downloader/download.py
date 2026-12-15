@@ -1392,7 +1392,7 @@ class Downloader:
                 skipped.append(f"{label} {value} 个")
         parts = []
         if downloaded:
-            parts.append(_("新下载：") + "、".join(downloaded))
+            parts.append(_("下载了：") + "、".join(downloaded))
         if skipped:
             parts.append(_("跳过已下载：") + "、".join(skipped))
         self.log.info("；".join(parts) if parts else _("没有需要下载的作品"))

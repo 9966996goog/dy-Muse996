@@ -151,7 +151,22 @@ class GuiConsole:
         # 原版内部参数生成方式的提示，每次打开都刷一行，
         # 对用户没有任何用，挡掉；真加载失败的错误不挡
         "encipher.py 未加载，将使用内置参数生成代码！",
+        # 原版说明书式提示：点击版自己会用大白话报状态，
+        # 这些重复确认只会让日志看起来像在念说明书
+        "创建默认配置文件 settings.json 成功！",
+        "请参考项目文档的快速入门部分，设置 Cookie 后重新运行程序！",
+        "建议根据实际使用需求修改配置文件 settings.json！",
+        "配置文件 cookie 参数未设置，抖音平台功能可能无法正常使用",
+        "配置文件 cookie_tiktok 参数未设置，TikTok 平台功能可能无法正常使用",
+        "当前 抖音 Cookie 已登录",
+        "写入 抖音 Cookie 成功！",
+        "开始提取作品数据",
     }
+
+    # 内部话日志：整行挡掉（带数量的那种按开头认）
+    _QUIET_PREFIXES = (
+        "筛选处理后作品数量",
+    )
 
     # 已下载跳过的逐条日志：更新保存账号时几十条刷满屏，
     # 汇总数在每批结束时本来就会报（跳过视频作品 N 个），
@@ -166,6 +181,8 @@ class GuiConsole:
     def _forward(self, args):
         text = _plain(args)
         if text.strip() in self._QUIET_LINES:
+            return
+        if text.strip().startswith(self._QUIET_PREFIXES):
             return
         if any(marker in text for marker in self._SKIP_MARKERS):
             return
@@ -717,9 +734,7 @@ class ClickCore:
         self.app.settings.update(data)
         self._sync_saved_accounts()
         self._emit("saved_accounts", self.list_saved_accounts())
-        self.log(
-            "备注名已自动填上：" + "、".join(f"「{n}」" for n in changed)
-        )
+        self.log("已保存主播：" + "、".join(changed))
 
     async def _store_saved_account(
         self, url: str, mark: str = "", auto: bool = False
@@ -752,22 +767,12 @@ class ClickCore:
                     self._sync_saved_accounts()
                     self._emit("saved_accounts", self.list_saved_accounts())
                 if mark_filled:
-                    message = (
-                        f"这个主播已经在保存列表里了，备注名已自动填上「{mark.strip()}」。"
-                        if auto
-                        else f"这个账号已经保存过了，备注名已自动填上「{mark.strip()}」。"
-                    )
+                    message = f"已保存主播：{mark.strip()}"
                     self.log(message)
                     self.feedback("saved", message)
                     return
-                if auto:
-                    message = "这个主播已经在保存列表里了，不用重复保存。"
-                else:
-                    name = str(item.get("mark") or "").strip()
-                    message = (
-                        f"这个账号已经保存过了{f'（备注：{name}）' if name else ''}，"
-                        "不用重复保存。"
-                    )
+                name = str(item.get("mark") or "").strip()
+                message = f"已保存过{f'：{name}' if name else ''}。"
                 self.log(message)
                 self.feedback("saved", message)
                 return
@@ -787,16 +792,7 @@ class ClickCore:
         self._sync_saved_accounts()
         self._emit("saved_accounts", self.list_saved_accounts())
         name = (mark or "").strip()
-        if auto:
-            message = (
-                f"已自动保存主播{f'「{name}」' if name else ''}到保存账号列表，"
-                "以后能一键更新；不想要了去「保存账号」页点选删掉。"
-            )
-        else:
-            message = (
-                f"已保存账号{f'「{name}」' if name else ''}，"
-                f"现在共保存了 {len(accounts)} 个。"
-            )
+        message = f"已保存主播{f'：{name}' if name else ''}。"
         self.log(message)
         self.feedback("saved", message)
 
@@ -1013,13 +1009,13 @@ class ClickCore:
         if cookie == self._current_cookie_text():
             # 框里显示的就是已保存的，没改动直接点保存：
             # 什么都不用做，绝不能把已保存的弄坏或清空
-            message = "Cookie 已经保存好了，没有改动，不用重新保存。"
+            message = "Cookie 没有改动。"
             self.log(message)
             self.feedback("settings", message)
             return True
         if self.app.cookie.run(cookie, tiktok=False):
             await self._refresh_engine()
-            message = "Cookie 已保存，马上生效。"
+            message = "Cookie 已保存。"
             self.log(message)
             self.feedback("settings", message)
             return True
