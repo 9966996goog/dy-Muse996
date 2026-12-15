@@ -1,6 +1,6 @@
 from ..app_paths import app_home
 
-# 打包版：exe 旁边的「抖音下载器」文件夹，生成的文件都收在里面
+# 打包版：桌面「抖音下载器」文件夹（不管 exe 放哪），生成的文件都收在里面
 ROOT = app_home()
 VOLUME = ROOT.joinpath("Volume")
 VOLUME.mkdir(exist_ok=True)
