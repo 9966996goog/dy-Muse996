@@ -18,8 +18,9 @@ import sys
 import threading
 import time
 import tkinter as tk
+import os
+import tempfile
 import urllib.request
-import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -416,6 +417,28 @@ def _page_numbers(page: int, total: int) -> list:
     return result
 
 
+
+
+def _preview_output_size(work: dict, max_w: int, max_h: int) -> dict:
+    """按作品宽高算预览解码尺寸（等比塞进窗口，不放大原画太多）。"""
+    try:
+        w, h = int(work.get("width") or 0), int(work.get("height") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w <= 0 or h <= 0:
+        return {"x": 405, "y": -1}
+    scale = min(max_w / w, max_h / h, 1.0)
+    out_w = max(2, int(w * scale) // 2 * 2)
+    out_h = max(2, int(h * scale) // 2 * 2)
+    return {"x": out_w, "y": out_h}
+
+def _safe_close_player(player):
+    try:
+        player.close_player()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class GuiApp:
     def __init__(self, root):
         _apply_preset()
@@ -450,6 +473,9 @@ class GuiApp:
         self._cover_images: dict[str, object] = {}
         self._cover_pending: set[str] = set()
         self._preview_callbacks: dict[int, object] = {}
+        self._preview_msg_handlers: dict[int, object] = {}
+        self._preview_window = None
+        self._preview_close = None
         # 加载计数：后端每拉完一页报一次真实个数，总数拿不到就是 None
         self._load_count = 0
         self._load_total = None
@@ -834,10 +860,7 @@ class GuiApp:
         self._fill_row_right(right, work, status)
 
     def _fill_row_right(self, right, work: dict, status: str):
-        """一行右边：状态文字 + 预览 + 下载（已下载的只有预览）。
-
-        以前右边是个没用的“…”圆圈，现在换成能点的明确按钮。
-        """
+        """一行右边：状态文字 + 预览。单独下载不要了，只留下载全部。"""
         for child in right.winfo_children():
             child.destroy()
         self._make_status_text(right, status)
@@ -845,20 +868,9 @@ class GuiApp:
             right, "预览", lambda w=work: self._open_preview(w), width=64
         )
         preview_btn.configure(height=32)
-        preview_btn.pack(side="left", padx=(0, 8))
+        preview_btn.pack(side="left")
         if status == STATUS_OK:
-            self._status_circle(right, "ok")
-        elif status in ("downloading", "retrying"):
-            btn = _primary_button(right, "下载中…", lambda: None, width=84)
-            btn.configure(height=32, state="disabled")
-            btn.pack(side="left")
-        else:
-            label = "重新下载" if status == STATUS_FAIL else "下载"
-            btn = _primary_button(
-                right, label, lambda w=work: self._download_one(w), width=84
-            )
-            btn.configure(height=32)
-            btn.pack(side="left")
+            self._status_circle(right, "ok").pack_configure(padx=(8, 0))
 
     # ---------- 封面 ----------
     def _request_cover(self, work: dict):
@@ -1012,12 +1024,8 @@ class GuiApp:
         except Exception as error:  # noqa: BLE001
             self.msg.put(("load_error", str(error)))
 
-    def _start_engine(self, works: list[dict], single: bool):
-        """开一轮下载（全部或单独一条），都在后台事件循环线程里跑。
-
-        界面线程不碰下载；进度靠队列回主线程，且只改对应那一行。
-        一次只跑一轮，老电脑不并发抢资源。
-        """
+    def _start_engine(self, works: list[dict]):
+        """开一轮下载全部，在后台事件循环线程里跑，界面不堵。"""
         self.downloading = True
         self.download_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -1026,20 +1034,9 @@ class GuiApp:
             self.backend.is_downloaded,
             on_event=lambda event: self.msg.put(("engine", event)),
         )
-        if single:
-            work = works[0]
-            self.status_var.set("正在下载这一条…")
-
-            async def _run_single():
-                # 临时列表装这一条：下好引擎会把它挪进 done，
-                # 界面收到 finished 后再把它从未下载列表里拿掉
-                await self.engine.run([work], self.done)
-
-            self._submit(_run_single())
-        else:
-            self.status_var.set("开始下载全部作品…")
-            # todo/done 就是界面这两个列表本身，下完会就地挪动
-            self._submit(self.engine.run(self.todo, self.done))
+        self.status_var.set("开始下载全部作品…")
+        # todo/done 就是界面这两个列表本身，下完会就地挪动
+        self._submit(self.engine.run(self.todo, self.done))
 
     def _download_all(self):
         if self.backend is None or self.downloading:
@@ -1047,19 +1044,7 @@ class GuiApp:
         if not self.todo:
             messagebox.showinfo(APP_TITLE, "未下载这边是空的，没有要下的。")
             return
-        self._start_engine(list(self.todo), single=False)
-
-    def _download_one(self, work: dict):
-        """单独下载这一条。"""
-        if self.backend is None:
-            messagebox.showwarning(APP_TITLE, "程序还没打开好，稍等一下再点。")
-            return
-        if self.downloading:
-            messagebox.showwarning(
-                APP_TITLE, "正在下载，等这一轮下完或先点停止下载。"
-            )
-            return
-        self._start_engine([work], single=True)
+        self._start_engine(list(self.todo))
 
     def _stop(self):
         if self.engine is not None:
@@ -1067,16 +1052,42 @@ class GuiApp:
             self.status_var.set("正在停止…")
 
     # ---------- 内容预览 ----------
-    def _open_preview(self, work: dict):
-        """预览窗口：大图+信息，图集能翻看，视频点播放用浏览器打开直链。
+    def _preview_headers(self) -> dict:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+            ),
+            "Referer": "https://www.douyin.com/",
+        }
+        # 直链有时认 Cookie，设置里填了就带上；没填就不带
+        try:
+            cookie = str(self.backend.read_settings().get("cookie") or "").strip()
+        except Exception:  # noqa: BLE001
+            cookie = ""
+        if cookie:
+            headers["Cookie"] = cookie
+        return headers
 
-        不在软件里内嵌播放器：Tkinter 内嵌视频要带一整套解码库，
-        老电脑又卡又容易崩。用浏览器播直链最稳，预览本身不堵界面
-        （图片都在后台线程下载，好了再贴上来）。
+    def _open_preview(self, work: dict):
+        """预览窗口只有画面本身。
+
+        视频：点预览立刻在软件里自动播放（带声音，不跳浏览器、
+        不用再点播放），点一下画面暂停，再点继续，关窗口立刻停。
+        图集：只显示图片，点左半边上一张、右半边下一张。
+        标题、日期、按钮这些一概不显示。
         """
+        # 同时只开一个预览，旧的先关（停播释放）
+        old_close = getattr(self, "_preview_close", None)
+        if old_close is not None:
+            try:
+                old_close()  # 关旧预览并停播，不能只关窗口声音还响
+            except Exception:  # noqa: BLE001
+                pass
+            self._preview_close = None
+
         type_ = str(work.get("type") or "")
-        # 注意：视频的 downloads 是单个直链字符串，图集/实况才是列表。
-        # 以前直接遍历字符串，把直链拆成一个个字符，播放地址就没了。
+        # 注意：视频的 downloads 是单个直链字符串，图集/实况才是列表
         raw_downloads = work.get("downloads") or []
         if isinstance(raw_downloads, str):
             raw_downloads = [raw_downloads]
@@ -1084,145 +1095,347 @@ class GuiApp:
             str(u) for u in raw_downloads
             if str(u).startswith(("http://", "https://", "file://"))
         ]
-        is_video = type_ == "视频"
-        image_urls = [
+        is_video = type_ == "视频" and bool(downloads)
+        pictures = [
             u for u in downloads
             if not u.split("?", 1)[0].lower().endswith(_VIDEO_EXTS)
             and "mime_type=video" not in u
         ]
-        if type_ in ("图集", "实况") and image_urls:
-            pictures = image_urls
-        elif is_video:
-            # 视频只显示一张封面，不走图集的上一张/下一张
-            pictures = _cover_candidates(work)[:1]
-        else:
+        if not is_video and not pictures:
             pictures = _cover_candidates(work)
-        video_url = ""
-        if is_video:
-            # 直链优先（浏览器直接播动起来的视频）；直链没有就退回
-            # 抖音作品页，保证视频类型一定有播放入口
-            video_url = downloads[0] if downloads else ""
-            if not video_url:
-                video_url = str(work.get("share_url") or "")
-            if not video_url and work.get("id"):
-                video_url = f"https://www.douyin.com/video/{work['id']}"
+
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        max_w = max(320, min(720, screen_w - 60))
+        max_h = max(320, min(780, screen_h - 90))
 
         window = ctk.CTkToplevel(self.root)
+        self._preview_window = window
         window.title("预览")
-        window.geometry("640x560")
-        window.minsize(520, 440)
+        window.configure(fg_color="#000000")
+        init_w, init_h = (405, 720) if is_video else (560, 560)
+        init_h = min(init_h, max_h)
+        init_w = min(init_w, max_w)
+        pos_x = max((screen_w - init_w) // 2, 0)
+        pos_y = max((screen_h - init_h) // 2, 0)
+        window.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+        window.minsize(240, 240)
         window.transient(self.root)
+
+        # 整个窗口就这一块画面，黑底，不带任何文字按钮
+        label = tk.Label(window, bg="#000000", bd=0, highlightthickness=0)
+        label.pack(fill="both", expand=True)
+
         token = id(window)
-        state = {"index": 0, "image": None}
+        state = {
+            "closed": False,
+            "player": None,
+            "photo": None,
+            "after": None,
+            "index": 0,
+            "sized": False,
+            "started": time.time(),
+            "fallback_tried": False,
+            "temp_file": None,
+            "eof": False,
+        }
 
-        image_label = ctk.CTkLabel(
-            window, text="正在打开图片…", font=(FONT, 13), text_color=SUB_TEXT,
-            width=580, height=320, corner_radius=8,
-            fg_color=_theme_pair("CTkFrame", "top_fg_color"),
-        )
-        image_label.pack(fill="both", expand=True, padx=16, pady=(14, 8))
+        def fit_window(w: int, h: int):
+            """按画面比例把窗口调到刚好装下（只调一次，用户拉大后不抢）。"""
+            if state["sized"] or w <= 0 or h <= 0:
+                return
+            state["sized"] = True
+            scale = min(max_w / w, max_h / h, 1.0)
+            win_w, win_h = max(240, int(w * scale)), max(240, int(h * scale))
+            x = max((screen_w - win_w) // 2, 0)
+            y = max((screen_h - win_h) // 2, 0)
+            try:
+                window.geometry(f"{win_w}x{win_h}+{x}+{y}")
+            except Exception:  # noqa: BLE001
+                pass
 
-        ctk.CTkLabel(
-            window, text=_short(work.get("desc") or "（无标题）", 80),
-            font=(FONT, 13, "bold"), anchor="w", wraplength=600,
-            justify="left",
-        ).pack(fill="x", padx=16)
-        info = str(work.get("create_time") or "")
-        if type_:
-            info += f"    {type_}"
-        extra = extra_text(work)
-        if extra:
-            info += f"    {extra}"
-        if work.get("nickname"):
-            info += f"    {work['nickname']}"
-        ctk.CTkLabel(
-            window, text=info, font=(FONT, 11), text_color=SUB_TEXT, anchor="w",
-        ).pack(fill="x", padx=16, pady=(2, 0))
+        def show_pil(pil):
+            from PIL import ImageTk
 
-        bar = ctk.CTkFrame(window, fg_color=_theme_pair("CTk", "fg_color"))
-        bar.pack(fill="x", padx=16, pady=12)
-        count_label = ctk.CTkLabel(
-            bar, text="", font=(FONT, 11), text_color=SUB_TEXT
-        )
+            pil = pil.copy()
+            pil.thumbnail((max_w, max_h))
+            photo = ImageTk.PhotoImage(pil)
+            state["photo"] = photo
+            label.configure(image=photo, text="")
+            fit_window(pil.width, pil.height)
 
+        def show_error():
+            try:
+                label.configure(
+                    image="", text="这个打不开", fg="#FFFFFF",
+                    font=(FONT, 14),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        # ----- 图集：只显示图片，点左右半边翻页 -----
         def show_picture():
             if not pictures:
-                image_label.configure(text="这个作品没有能预览的图片")
-                count_label.configure(text="")
+                show_error()
                 return
             index = state["index"] % len(pictures)
             state["index"] = index
-            count_label.configure(
-                text=f"第 {index + 1} 张 / 共 {len(pictures)} 张"
-                if len(pictures) > 1 else ""
-            )
-            image_label.configure(text="正在打开图片…", image=None)
             url = pictures[index]
 
             def _done(pil, _index=index):
-                if state["index"] != _index:
-                    return  # 已经翻到别的图了，这张作废
-                if pil is None:
-                    image_label.configure(text="图片没打开出来，检查一下网络")
+                if state["closed"] or state["index"] != _index:
                     return
-                # 按窗口大小等比缩放显示
-                pil = pil.copy()
-                pil.thumbnail((580, 320))
-                image = ctk.CTkImage(
-                    light_image=pil, dark_image=pil, size=pil.size
-                )
-                state["image"] = image
-                image_label.configure(image=image, text="")
+                if pil is None:
+                    show_error()
+                    return
+                show_pil(pil)
 
             self._preview_callbacks[token] = _done
             threading.Thread(
                 target=lambda: self.msg.put(
-                    ("preview_image", (token, _fetch_image_pil(url)))
+                    ("preview_image", (token, _fetch_image_pil(url, max_w)))
                 ),
                 daemon=True,
             ).start()
 
-        if type_ in ("图集", "实况") and len(pictures) > 1:
-            prev_btn = _outline_button(
-                bar, "上一张",
-                lambda: (state.update(index=state["index"] - 1), show_picture()),
-                width=84,
-            )
-            prev_btn.pack(side="left")
-            next_btn = _outline_button(
-                bar, "下一张",
-                lambda: (state.update(index=state["index"] + 1), show_picture()),
-                width=84,
-            )
-            next_btn.pack(side="left", padx=(8, 0))
-            count_label.pack(side="left", padx=(12, 0))
+        # ----- 视频：软件内自动播放 -----
+        def make_player(source: str):
+            # 打包版把播放库的 DLL 放在 share/ffpyplayer 下，先告诉系统去哪找
+            base = getattr(sys, "_MEIPASS", None)
+            if base and hasattr(os, "add_dll_directory"):
+                for sub in ("ffmpeg", "sdl"):
+                    folder = os.path.join(base, "share", "ffpyplayer", sub, "bin")
+                    if os.path.isdir(folder):
+                        try:
+                            os.add_dll_directory(folder)
+                        except Exception:  # noqa: BLE001
+                            pass
+            from ffpyplayer.player import MediaPlayer
 
-        _outline_button(bar, "关闭", window.destroy, width=84).pack(side="right")
-        work_id = str(work.get("id") or "")
-        if self.status.get(work_id) != STATUS_OK and work not in self.done:
-            dl_btn = _primary_button(
-                bar, "下载这条",
-                lambda w=work: self._download_one(w), width=110,
-            )
-            dl_btn.pack(side="right", padx=(0, 8))
-        if is_video and video_url:
-            # 视频预览的大播放按钮：点开用浏览器真播放，不是只看封面。
-            # 不内嵌播放器：Tkinter 内嵌要带整套解码库，老电脑又卡又崩。
-            play_btn = _primary_button(
-                bar, "▶ 播放视频",
-                lambda u=video_url: webbrowser.open(u), width=150,
-            )
-            play_btn.pack(side="left")
-            image_label.bind(
-                "<Button-1>", lambda _e, u=video_url: webbrowser.open(u)
+            headers = self._preview_headers()
+            # 请求头只对网络直链传，本地文件传了反而打不开
+            lib_opts = {}
+            if str(source).startswith(("http://", "https://")):
+                lib_opts = {
+                    "headers": "".join(
+                        f"{k}: {v}\r\n" for k, v in headers.items()
+                    ),
+                    "reconnect": "1",
+                    "reconnect_streamed": "1",
+                    "reconnect_delay_max": "5",
+                    "rw_timeout": "15000000",
+                }
+            return MediaPlayer(
+                source,
+                ff_opts={
+                    "paused": False,  # 打开就自动播放，不用再点
+                    "out_fmt": "rgb24",
+                    "framedrop": True,
+                    "sn": True,
+                    # 画面先缩到窗口大小再贴，老电脑不解码原图硬贴
+                    **_preview_output_size(work, max_w, max_h),
+                },
+                lib_opts=lib_opts,
+                loglevel="error",
             )
 
-        def _on_preview_close():
+        def start_player(source: str):
+            """后台开播放器（联网探测不能堵界面），好了自动播。"""
+            def _open():
+                try:
+                    player = make_player(source)
+                except Exception:  # noqa: BLE001
+                    player = None
+                self.msg.put(("preview_player", (token, player, source)))
+
+            threading.Thread(target=_open, daemon=True).start()
+
+        def cache_then_play(url: str):
+            """直链流播不了的退路：先缓存到临时文件，好了自动播，不用再点。"""
+            def _download():
+                path = None
+                try:
+                    request = urllib.request.Request(
+                        url, headers=self._preview_headers()
+                    )
+                    fd, path = tempfile.mkstemp(suffix=".mp4")
+                    with os.fdopen(fd, "wb") as out, urllib.request.urlopen(
+                        request, timeout=30
+                    ) as response:
+                        while not state["closed"]:
+                            chunk = response.read(256 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                    if state["closed"]:
+                        raise RuntimeError("closed")
+                    state["temp_file"] = path
+                    self.msg.put(("preview_cached", (token, path)))
+                except Exception:  # noqa: BLE001
+                    if path:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                    if not state["closed"]:
+                        self.msg.put(("preview_cached", (token, None)))
+
+            threading.Thread(target=_download, daemon=True).start()
+
+        def frame_loop():
+            if state["closed"]:
+                return
+            player = state["player"]
+            if player is None:
+                # 还在打开/缓存：等太久没画面就走缓存退路
+                if (
+                    is_video
+                    and not state["fallback_tried"]
+                    and time.time() - state["started"] > 10
+                    and downloads[0].startswith(("http://", "https://"))
+                ):
+                    state["fallback_tried"] = True
+                    cache_then_play(downloads[0])
+                state["after"] = window.after(100, frame_loop)
+                return
+            try:
+                frame, val = player.get_frame()
+            except Exception:  # noqa: BLE001
+                frame, val = None, "eof"
+            if val == "eof":
+                state["eof"] = True
+                return  # 停在最后一帧，点画面从头再播
+            delay = 30
+            if frame is not None:
+                img, _pts = frame
+                try:
+                    from PIL import Image, ImageTk
+
+                    w, h = img.get_size()
+                    buf = img.to_memoryview()[0]
+                    pil = Image.frombytes("RGB", (w, h), bytes(buf))
+                    if w > max_w or h > max_h:
+                        pil.thumbnail((max_w, max_h))
+                        w, h = pil.size
+                    photo = ImageTk.PhotoImage(pil)
+                    state["photo"] = photo
+                    label.configure(image=photo, text="")
+                    fit_window(w, h)
+                except Exception:  # noqa: BLE001
+                    pass
+                if isinstance(val, (int, float)):
+                    delay = int(min(max(val * 1000, 5), 50))
+            elif val == "paused":
+                delay = 100
+            state["after"] = window.after(delay, frame_loop)
+
+        def on_click(event):
+            if is_video:
+                player = state["player"]
+                if player is None:
+                    return
+                try:
+                    if state["eof"]:
+                        state["eof"] = False
+                        player.seek(0, relative=False, accurate=False)
+                        player.set_pause(False)
+                        frame_loop()
+                    else:
+                        player.toggle_pause()  # 点中间暂停，再点继续
+                except Exception:  # noqa: BLE001
+                    pass
+            elif len(pictures) > 1:
+                # 图集点左半边上一张、右半边下一张，没有按钮
+                width = max(label.winfo_width(), 1)
+                state["index"] += -1 if event.x < width / 2 else 1
+                show_picture()
+
+        label.bind("<Button-1>", on_click)
+
+        def on_close():
+            state["closed"] = True
             self._preview_callbacks.pop(token, None)
+            if state["after"] is not None:
+                try:
+                    window.after_cancel(state["after"])
+                except Exception:  # noqa: BLE001
+                    pass
+            player = state["player"]
+            state["player"] = None
+            if player is not None:
+                # 关播放器可能慢，放后台，窗口立刻关、声音立刻停
+                threading.Thread(
+                    target=lambda: _close_player(player), daemon=True
+                ).start()
+            temp_file = state["temp_file"]
+            if temp_file:
+                def _remove():
+                    for _ in range(20):
+                        try:
+                            os.remove(temp_file)
+                            return
+                        except OSError:
+                            time.sleep(0.25)
+
+                threading.Thread(target=_remove, daemon=True).start()
+            if getattr(self, "_preview_window", None) is window:
+                self._preview_window = None
+                self._preview_close = None
             window.destroy()
 
-        window.protocol("WM_DELETE_WINDOW", _on_preview_close)
-        show_picture()
+        def _close_player(player):
+            try:
+                player.close_player()
+            except Exception:  # noqa: BLE001
+                pass
+
+        window.protocol("WM_DELETE_WINDOW", on_close)
+        # 播放器/缓存好了的消息走主队列回来，在这里接
+        def handle_preview_msg(kind, payload):
+            _token, *rest = payload
+            if _token != token or state["closed"]:
+                # 窗口已关才回来的播放器，直接关掉别出声
+                if kind == "preview_player" and rest and rest[0] is not None:
+                    threading.Thread(
+                        target=lambda: _close_player(rest[0]), daemon=True
+                    ).start()
+                return
+            if kind == "preview_player":
+                player, source = rest
+                if player is None:
+                    if (
+                        not state["fallback_tried"]
+                        and str(source).startswith(("http://", "https://"))
+                    ):
+                        state["fallback_tried"] = True
+                        cache_then_play(source)
+                    else:
+                        show_error()
+                    return
+                state["player"] = player
+                state["started"] = time.time()
+            elif kind == "preview_cached":
+                path = rest[0]
+                if path:
+                    start_player(path)
+                else:
+                    show_error()
+
+        self._preview_msg_handlers[token] = handle_preview_msg
+        _orig_close = on_close
+
+        def on_close_full():
+            self._preview_msg_handlers.pop(token, None)
+            _orig_close()
+
+        window.protocol("WM_DELETE_WINDOW", on_close_full)
+        self._preview_close = on_close_full
+
+        if is_video:
+            start_player(downloads[0])
+            frame_loop()
+        else:
+            show_picture()
 
     # ---------- 设置 ----------
     def _open_settings(self):
@@ -1446,6 +1659,19 @@ class GuiApp:
                     callback(pil)
                 except Exception:  # noqa: BLE001 - 预览窗已关就算了
                     pass
+        elif kind in ("preview_player", "preview_cached"):
+            handler = self._preview_msg_handlers.get(payload[0])
+            if handler is not None:
+                try:
+                    handler(kind, payload)
+                except Exception:  # noqa: BLE001 - 预览窗已关就算了
+                    pass
+            elif kind == "preview_player" and payload[1] is not None:
+                # 预览已关播放器才打开好，立刻关掉别出声
+                player = payload[1]
+                threading.Thread(
+                    target=lambda: _safe_close_player(player), daemon=True
+                ).start()
         elif kind == "engine":
             self._handle_engine(payload)
 
@@ -1481,7 +1707,7 @@ class GuiApp:
             self.downloading = False
             self.download_button.configure(state="normal")
             self.stop_button.configure(state="disabled")
-            # 单独下载下好的：从未下载列表里拿掉（下载全部时引擎已就地挪好）
+            # 下好的从未下载列表里拿掉（引擎已就地挪好，这里再对齐一次）
             done_ids = {str(w.get("id") or "") for w in self.done}
             self.todo = [
                 w for w in self.todo
@@ -1492,12 +1718,6 @@ class GuiApp:
                     f"已停止。下好的 {summary['ok']} 个在已完成那边，"
                     f"没下完的还留在这边。"
                 )
-            elif summary["ok"] + summary["fail"] == 1:
-                text = (
-                    "这一条下好了，已挪到已完成那边。"
-                    if summary["ok"]
-                    else "这一条没下下来，留在未下载这边，可以再点下载。"
-                )
             else:
                 text = (
                     f"下完了：成功 {summary['ok']} 个，"
@@ -1507,6 +1727,11 @@ class GuiApp:
             self._refresh_list()
 
     def _on_close(self):
+        if getattr(self, "_preview_close", None) is not None:
+            try:
+                self._preview_close()
+            except Exception:  # noqa: BLE001
+                pass
         if self.engine is not None and self.downloading:
             self.engine.request_stop()
         if self.backend is not None:

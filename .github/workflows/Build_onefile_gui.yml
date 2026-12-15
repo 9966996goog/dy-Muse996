@@ -30,30 +30,38 @@ jobs:
           python -m pip install --upgrade pip
           pip install aiofiles aiosqlite curl-cffi emoji pydantic rich
           pip install pyinstaller
-          pip install customtkinter pillow
+          pip install customtkinter pillow ffpyplayer
 
+      # ffpyplayer 是软件内视频预览播放器（带声音、能暂停），
+      # 它的 ffmpeg/SDL DLL 装在 Python 的 share/ffpyplayer 下，
+      # 要整份带进 exe，程序运行时从解包目录里找。
       - name: 打包单文件 exe
-        run: >
-          pyinstaller --onefile --windowed
-          --name "抖音下载器"
-          --icon "static/images/DouK-Downloader.ico"
-          --add-data "static;static"
-          --add-data "locale;locale"
-          --collect-all curl_cffi
-          --collect-all customtkinter
-          --exclude-module fastapi
-          --exclude-module uvicorn
-          --exclude-module starlette
-          --exclude-module lxml
-          --exclude-module javascript
-          --exclude-module pyperclip
-          --exclude-module openpyxl
-          --exclude-module textual
-          --exclude-module src.cli_edition
-          --exclude-module src.tui_edition
-          --exclude-module src.testers
-          --noconfirm
-          gui_main.py
+        shell: pwsh
+        run: |
+          $share = python -c "import os,sys; print(os.path.join(sys.prefix, 'share', 'ffpyplayer'))"
+          Write-Host "ffpyplayer share: $share"
+          pyinstaller --onefile --windowed `
+            --name "抖音下载器" `
+            --icon "static/images/DouK-Downloader.ico" `
+            --add-data "static;static" `
+            --add-data "locale;locale" `
+            --add-data "$share;share/ffpyplayer" `
+            --collect-all curl_cffi `
+            --collect-all customtkinter `
+            --collect-all ffpyplayer `
+            --exclude-module fastapi `
+            --exclude-module uvicorn `
+            --exclude-module starlette `
+            --exclude-module lxml `
+            --exclude-module javascript `
+            --exclude-module pyperclip `
+            --exclude-module openpyxl `
+            --exclude-module textual `
+            --exclude-module src.cli_edition `
+            --exclude-module src.tui_edition `
+            --exclude-module src.testers `
+            --noconfirm `
+            gui_main.py
 
       - name: 上传成品
         uses: actions/upload-artifact@v4
