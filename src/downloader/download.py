@@ -361,7 +361,10 @@ class Downloader:
         # 旧版本下载的作品记录里没有作者信息，不会出现在作者列表里。
         work_authors = {
             item["id"]: (
-                str(item.get("uid") or ""),
+                # sec_uid 是账号稳定 ID，优先用它记作者；少数作品
+                # 的 uid 与账号大多数作品不一致，会把同一主播的
+                # 下载记录拆成多条。没有 sec_uid 时再退回 uid。
+                str(item.get("sec_uid") or item.get("uid") or ""),
                 str(item.get("nickname") or ""),
             )
             for item in data

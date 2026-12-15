@@ -26,7 +26,7 @@ jobs:
           pip install -r requirements.txt pyinstaller pytest
 
       - name: 跑界面逻辑测试
-        run: python -m pytest tests/test_main_click.py tests/test_app_paths.py -q
+        run: python -m pytest tests/test_main_click.py tests/test_app_paths.py tests/test_database_authors.py -q
 
       - name: 打包单文件 exe
         shell: pwsh

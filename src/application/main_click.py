@@ -1098,9 +1098,13 @@ class ClickCore:
         rows = []
         for r in await self.app.recorder.list_authors():
             uid, name, source, count = r[0], r[1], r[2] or "", r[3]
+            # 合并行包含的全部 UID，删除时一起删干净；旧的
+            # 四元组记录没有第五项时就只有代表 UID 一个。
+            uids = r[4] if len(r) > 4 and r[4] else (uid,)
             rows.append(
                 {
                     "uid": str(uid or ""),
+                    "uids": [str(item) for item in uids if str(item)],
                     "name": str(name or ""),
                     "source": str(source),
                     "source_label": str(source) or "早期记录",
@@ -1120,7 +1124,9 @@ class ClickCore:
         )
         return rows
 
-    async def job_delete_author(self, uid: str, source: str, label: str) -> int:
+    async def job_delete_author(
+        self, uid: str | list | tuple, source: str, label: str
+    ) -> int:
         deleted = await self.app.recorder.delete_by_author(uid, source)
         message = (
             f"已删除作者 {label} 的 {deleted} 部作品下载记录，"
@@ -1860,7 +1866,7 @@ def run_click(core: ClickCore | None = None) -> None:
         if selection and author_rows:
             try:
                 old = author_rows[int(selection[0])]
-                selected = (old["uid"], old["source"])
+                selected = (old["name"], old["source"], tuple(old.get("uids") or ()))
             except (IndexError, ValueError):
                 selected = None
         author_rows.clear()
@@ -1872,7 +1878,9 @@ def run_click(core: ClickCore | None = None) -> None:
                 values=(row["name"] or row["uid"], row["source_label"], row["count"]),
             )
         for index, row in enumerate(rows):
-            if selected and (row["uid"], row["source"]) == selected:
+            if selected and (
+                row["name"], row["source"], tuple(row.get("uids") or ())
+            ) == selected:
                 tree.selection_set(str(index))
                 tree.see(str(index))
                 break
@@ -1922,7 +1930,9 @@ def run_click(core: ClickCore | None = None) -> None:
 
         async def _delete():
             await core.job_delete_author(
-                row["uid"], row["source"], row["name"] or row["uid"]
+                row.get("uids") or row["uid"],
+                row["source"],
+                row["name"] or row["uid"],
             )
             rows = await core.list_authors(search_var.get().strip())
             core.events.put(("authors", rows))

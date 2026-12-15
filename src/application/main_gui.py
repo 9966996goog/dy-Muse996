@@ -289,14 +289,17 @@ class GuiCore:
         for r in raw_rows:
             if isinstance(r, dict):
                 uid = r.get("uid")
+                uids = r.get("uids") or (uid,)
                 name = r.get("name")
                 source = r.get("source") or ""
                 count = r.get("count") or 0
             else:
                 uid, name, source, count = r[0], r[1], r[2] or "", r[3]
+                uids = r[4] if len(r) > 4 and r[4] else (uid,)
             rows.append(
                 {
                     "uid": str(uid or ""),
+                    "uids": [str(item) for item in uids if str(item)],
                     "name": str(name or ""),
                     "source": str(source),
                     "source_label": str(source) or _("早期记录"),
@@ -310,7 +313,7 @@ class GuiCore:
         )
         return rows
 
-    async def delete_author(self, uid: str, source: str) -> int:
+    async def delete_author(self, uid: str | list | tuple, source: str) -> int:
         return await self.app.recorder.delete_by_author(uid, source)
 
     async def clear_records(self) -> None:
@@ -763,7 +766,7 @@ async def run_gui(app) -> None:
             return
 
         async def _delete():
-            await core.delete_author(str(row.get("uid") or ""), str(row.get("source") or ""))
+            await core.delete_author(row.get("uids") or str(row.get("uid") or ""), str(row.get("source") or ""))
             fill_authors(await core.list_authors(search_var.get().strip()))
 
         spawn(_delete(), lambda e: records_feedback.set(_("删除失败：{error}").format(error=e)))

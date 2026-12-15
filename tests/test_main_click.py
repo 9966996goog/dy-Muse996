@@ -149,7 +149,7 @@ class FakeRecorder:
     async def list_authors(self):
         return [
             ("uid2", "乙作者", "合集作品", 3),
-            ("uid1", "甲作者", "账号作品", 5),
+            ("uid1", "甲作者", "账号作品", 5, ("uid1", "uid1b")),
             ("uid3", "丙作者", "", 1),
         ]
 
@@ -398,11 +398,12 @@ def test_cookie_toggle_rules_and_records(monkeypatch):
             rows = await core.list_authors()
             assert [r["name"] for r in rows] == ["甲作者", "乙作者", "丙作者"]
             assert rows[2]["source_label"] == "早期记录"
-            await core.job_delete_author("uid1", "账号作品", "甲作者")
+            assert rows[0]["uids"] == ["uid1", "uid1b"]
+            await core.job_delete_author(rows[0]["uids"], "账号作品", "甲作者")
             await core.job_clear_records()
 
         submit_and_wait(core, "记录", check_authors)
-        assert ("uid1", "账号作品") in app.recorder.deleted
+        assert (["uid1", "uid1b"], "账号作品") in app.recorder.deleted
     finally:
         core.shutdown()
 

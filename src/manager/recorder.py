@@ -144,7 +144,7 @@ class DownloadRecorder:
         return await self.database.list_download_authors()
 
     async def delete_by_author(
-        self, author_uid: str, source: str = None
+        self, author_uid: str | list | tuple, source: str = None
     ) -> int:
         if self.switch and author_uid:
             return await self.database.delete_download_data_by_author(

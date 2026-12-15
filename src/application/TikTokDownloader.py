@@ -388,8 +388,9 @@ class TikTokDownloader:
             return
         raw_authors = await self.recorder.list_authors()
         authors = [
-            (r[0], r[1], r[2], r[3]) for r in raw_authors
-        ]  # （作者 UID，昵称，来源，作品数）
+            (r[0], r[1], r[2], r[3], r[4] if len(r) > 4 else (r[0],))
+            for r in raw_authors
+        ]  # （代表 UID，昵称，来源，作品数，合并行全部 UID）
         if not authors:
             self.console.warning(
                 "还没有带作者信息的下载记录（旧版本下载的作品没有存作者信息），"
@@ -420,7 +421,7 @@ class TikTokDownloader:
             )
         options = [
             f"{name or uid}（{source or '早期记录'}，{count} 部作品）"
-            for uid, name, source, count in authors
+            for uid, name, source, count, _uids in authors
         ]
         options.append("清空全部下载记录")
         options.append("取消")
@@ -438,8 +439,8 @@ class TikTokDownloader:
             return
         if choice not in range(1, len(options) - 1):
             return
-        uid, name, source, _count = authors[choice - 1]
-        deleted = await self.recorder.delete_by_author(uid, source)
+        uid, name, source, _count, uids = authors[choice - 1]
+        deleted = await self.recorder.delete_by_author(uids or uid, source)
         label = source or "早期记录"
         self.console.info(
             f"已删除作者 {name or uid} 在「{label}」里的 {deleted} 部作品下载记录！"

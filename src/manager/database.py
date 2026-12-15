@@ -149,11 +149,13 @@ class Database:
         await self.database.commit()
 
     async def list_download_authors(self) -> list:
-        """按“作者 + 来源”汇总下载记录
+        """按“作者名 + 来源”汇总下载记录。
 
-        每行是（作者 UID，昵称，来源，作品数）。同一位作者如果既在
-        账号作品里下过、又在收藏里下过，会分成两行，删除时各删各的。
-        只有新版下载的作品才有作者信息，旧记录不参与汇总。
+        每行是（代表 UID，昵称，来源，作品数，全部 UID）。
+        同一主播少数作品的 UID 可能与大多数不一致（共创或平台
+        字段差异），只按 UID 分组会把一个人拆成好几行；有作者名
+        时按名字合并。作者名为空的旧记录仍按 UID 分开，避免把
+        不同作者乱合并。同一作者不同来源仍分行，删除时各删各的。
         """
         await self.cursor.execute(
             "SELECT AUTHOR_UID, MAX(AUTHOR_NAME) AS AUTHOR_NAME, "
@@ -161,21 +163,48 @@ class Database:
             "FROM download_data WHERE AUTHOR_UID IS NOT NULL AND AUTHOR_UID != '' "
             "GROUP BY AUTHOR_UID, IFNULL(SOURCE, '') ORDER BY CNT DESC, AUTHOR_NAME;"
         )
-        return await self.cursor.fetchall()
+        merged = {}
+        for row in await self.cursor.fetchall():
+            uid = str(row["AUTHOR_UID"] or "")
+            name = str(row["AUTHOR_NAME"] or "").strip()
+            source = str(row["SOURCE"] or "")
+            count = int(row["CNT"] or 0)
+            key = (name, source) if name else (uid, source)
+            current = merged.get(key)
+            if current is None:
+                merged[key] = [uid, name, source, count, [uid]]
+            else:
+                current[3] += count
+                if uid not in current[4]:
+                    current[4].append(uid)
+        rows = [
+            (uid, name, source, count, tuple(uids))
+            for uid, name, source, count, uids in merged.values()
+        ]
+        rows.sort(key=lambda row: (-row[3], row[1]))
+        return rows
 
     async def delete_download_data_by_author(
-        self, author_uid: str, source: str = None
+        self, author_uid: str | list | tuple, source: str = None
     ) -> int:
-        """删掉某一个作者的下载记录，返回删掉的作品数
+        """删掉某一个作者的下载记录，返回删掉的作品数。
 
-        source 为 None 时删该作者的全部记录；给了来源时只删那个
-        来源下的记录（如只删“账号作品”的，不动“收藏作品”的）。
+        author_uid 可以是合并显示行包含的全部 UID；source 为
+        None 时删该作者的全部记录，给了来源时只删那个来源下
+        的记录（如只删“账号作品”的，不动“收藏作品”的）。
         """
-        if source is None:
-            where, args = "AUTHOR_UID=?", (author_uid,)
+        if isinstance(author_uid, (list, tuple, set)):
+            uids = [str(uid) for uid in author_uid if str(uid)]
         else:
-            where = "AUTHOR_UID=? AND IFNULL(SOURCE, '')=?"
-            args = (author_uid, source)
+            uids = [str(author_uid)] if str(author_uid) else []
+        if not uids:
+            return 0
+        placeholders = ",".join("?" for _ in uids)
+        if source is None:
+            where, args = f"AUTHOR_UID IN ({placeholders})", tuple(uids)
+        else:
+            where = f"AUTHOR_UID IN ({placeholders}) AND IFNULL(SOURCE, '')=?"
+            args = (*uids, source)
         await self.cursor.execute(
             f"SELECT COUNT(*) AS CNT FROM download_data WHERE {where};",
             args,
