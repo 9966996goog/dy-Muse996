@@ -90,9 +90,10 @@ def test_existing_click_settings_never_overwritten(tmp_path):
 
     home = app_home(exe_dir=exe_dir, desktop=desktop)
     assert home == desktop / "抖音下载器点击版"
-    # 已有 Cookie 不覆盖；空着的 cookie_tiktok 单独补上
+    # 已有 Cookie 不覆盖，也不再去读主聊天版文件夹：
+    # cookie_tiktok 空着也不补，主版用不到它
     assert read_cookie(home / "Volume") == "点击版Cookie"
-    assert read_settings(home / "Volume")["cookie_tiktok"] == "tk"
+    assert read_settings(home / "Volume")["cookie_tiktok"] == ""
     assert (home / "Volume" / "DouK-Downloader.db").read_bytes() == b"click-db"
 
 

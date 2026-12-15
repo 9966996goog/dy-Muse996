@@ -247,11 +247,14 @@ def _fill_missing_cookies(
             return  # 设置读不懂就不碰它，免得弄丢用户其他设置
     else:
         current = {}
+    # 点击版自己的抖音 Cookie 已有就直接独立使用，不再每次
+    # 启动都去读主聊天版文件夹（cookie_tiktok 空着也不找，
+    # 主版用不到它，为它一直去读别人的文件夹很怪）
+    if not _cookie_empty(current.get("cookie")):
+        return
     missing = [
         key for key in ("cookie", "cookie_tiktok") if _cookie_empty(current.get(key))
     ]
-    if not missing:
-        return
     missing_count = len(missing)
     for source_path in _cookie_sources(exe_dir, desktop, old_homes, home):
         if not missing:

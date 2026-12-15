@@ -111,17 +111,26 @@ class GuiConsole:
     def __init__(self, core: "ClickCore"):
         self._core = core
 
+    # 原版保存设置时顺手打印的确认话，点击版自己会报结果，
+    # 再显示一遍只会让日志看起来像在自言自语
+    _QUIET_LINES = {"保存配置成功！", "修改设置成功！"}
+
+    def _forward(self, args):
+        text = _plain(args)
+        if text.strip() not in self._QUIET_LINES:
+            self._core.log(text)
+
     def print(self, *args, **kwargs):
-        self._core.log(_plain(args))
+        self._forward(args)
 
     def info(self, *args, **kwargs):
-        self._core.log(_plain(args))
+        self._forward(args)
 
     def warning(self, *args, **kwargs):
-        self._core.log(_plain(args))
+        self._forward(args)
 
     def error(self, *args, **kwargs):
-        self._core.log(_plain(args))
+        self._forward(args)
 
     def debug(self, *args, **kwargs):
         pass
@@ -162,6 +171,10 @@ class ClickCore:
 
     def _emit(self, kind, payload=None) -> None:
         self.events.put((kind, payload))
+
+    def feedback(self, target: str, text: str) -> None:
+        """把结果显示在用户当前那一页，而不是只写进下载页日志。"""
+        self._emit("feedback", (target, text))
 
     def ask(self, kind, payload):
         """向窗口提一个需要点击回答的问题，阻塞等回答（和原版
@@ -213,12 +226,14 @@ class ClickCore:
         self.app.settings.console = self.console
         self.app.cookie.console = self.console
         async with self.app:
-            self.app.project_info()
+            # 不打印原版命令窗口那套英文横幅/项目地址：窗口标题
+            # 已经写清是什么软件，日志里再来一遍只会显得怪
             self.app.check_config()
             await self.app.check_settings(False)
             await self._skip_disclaimer()
             self._build_engine()
             self.ready = True
+            self.log("准备好了。粘贴链接点「开始」就能下载。")
             self._emit("ready", self.status())
             # 等窗口关闭信号；任务由 submit() 往这个循环里投递
             while not self._shutdown.is_set():
@@ -290,17 +305,25 @@ class ClickCore:
 
         async def runner():
             if not quiet:
-                self._emit("job", (True, title))
+                self._emit("job", (True, title, None))
+            success = True
             try:
-                await coro_factory()
-                if not quiet:
+                # 任务返回 False 表示没做成（链接不对、没保存等），
+                # 不能再报「已完成」误导用户
+                if await coro_factory() is False:
+                    success = False
+                    if not quiet:
+                        self.log(f"「{title}」没有完成，看上面提示。")
+                elif not quiet:
                     self.log(f"「{title}」已完成。")
             except asyncio.CancelledError:
+                success = False
                 self.log(
                     "已停止。已经下载好的文件不会白下，"
                     "下次下载时会自动跳过它们。"
                 )
             except Exception as error:  # noqa: BLE001 - 窗口要看到原因
+                success = False
                 self.log(f"出错：{error}")
             finally:
                 # 任务结束（尤其被停止）后重建引擎，下一次开始
@@ -311,7 +334,7 @@ class ClickCore:
                     pass
                 self._job_finished.set()
                 if not quiet:
-                    self._emit("job", (False, title))
+                    self._emit("job", (False, title, success))
                 self._emit("ready", self.status())
 
         self._job_task = asyncio.run_coroutine_threadsafe(
@@ -330,52 +353,72 @@ class ClickCore:
 
     # ---------- 账号作品 ----------
 
-    async def job_account_link(self, text: str) -> None:
+    async def job_account_link(self, text: str) -> bool:
         url = parse_links_text(text)
         if not url:
             self.log("先把账号主页链接粘贴进来，再点开始。")
-            return
+            return False
         links = await self.engine.links.run(url, "user")
         if not links:
             # 链接认不出是账号主页：不自动保存，免得污染列表
-            self.log(f"{url} 提取账号 sec_user_id 失败")
-            return
+            self.log("没认出这是账号主页链接，检查一下链接再试。")
+            return False
         # 认出是账号主页就自动存进保存账号列表，再开始下载；
         # 下载失败也保留，之后能在保存页一键重试或删掉。
-        # 自动保存出问题不挡这次下载。
+        # 自动保存出问题不挡这次下载。备注昵称等下载完再补，
+        # 不在下载前多发一次请求拖慢开始。
         try:
-            await self._auto_save_account(text, links)
+            await self._auto_save_account(links)
         except asyncio.CancelledError:
             raise
         except Exception:
             self.log("自动保存账号失败，不影响这次下载。")
         await self.engine._TikTok__account_detail_handle(links, False)
-
-    async def job_account_saved(self) -> None:
-        # 原版「使用 accounts_urls 参数的账号链接」
-        if not any(row["enable"] for row in self.list_saved_accounts()):
-            self.log(
-                "还没有保存账号。先去「保存账号」页粘贴主播主页链接，"
-                "点「保存账号」存好，再回来点开始。"
+        try:
+            await self._fill_empty_marks(
+                {f"user:{str(i).strip()}" for i in links}
             )
-            return
-        # 已保存但备注为空的，下载前顺手把主播昵称补上；
-        # 拿不到就空着，不挡下载。已有备注绝不覆盖。
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        return True
+
+    async def job_account_saved(self) -> bool:
+        rows = self.list_saved_accounts()
+        if not rows:
+            self.log(
+                "还没有保存账号。粘贴主播主页链接下载一次，"
+                "就会自动存好；也可以去「保存账号」页手动保存。"
+            )
+            return False
+        if not any(row["enable"] for row in rows):
+            names = "、".join(row["mark"] or row["url"] for row in rows)
+            self.log(
+                f"保存的账号都是停用状态，这次没有下载：{names}。"
+                "去「保存账号」页点选一个，点「下载这个主播」就会启用他。"
+            )
+            return False
+        disabled = [r for r in rows if not r["enable"]]
+        if disabled:
+            names = "、".join(r["mark"] or r["url"] for r in disabled)
+            self.log(f"有 {len(disabled)} 个保存的账号是停用状态，这次跳过：{names}")
+        await self.engine.account_detail_batch()
+        # 备注为空的下载完再补昵称，不挡下载开始
         try:
             await self._fill_empty_marks()
         except asyncio.CancelledError:
             raise
         except Exception:
             pass
-        await self.engine.account_detail_batch()
+        return True
 
-    async def job_account_saved_one(self, url: str) -> None:
+    async def job_account_saved_one(self, url: str) -> bool:
         # 只下载选中的这一个已保存主播：与原版批量下载里处理
-        # 单个账号完全同一条路径（check_sec_user_id +
-        # deal_account_detail），保存时的备注/日期等设置照样生效
+        # 单个账号完全同一条路径，保存时的备注/日期等设置照样生效
         if not (url or "").strip():
             self.log("先在「保存账号」列表里点选一个主播，再点「下载这个主播」。")
-            return
+            return False
         entry = None
         data = self.app.settings.read()
         for item in data.get("accounts_urls") or []:
@@ -388,33 +431,38 @@ class ClickCore:
         if entry is None:
             self.log("这个主播已经不在保存列表里了，刷新列表再选一次。")
             self._emit("saved_accounts", self.list_saved_accounts())
-            return
+            return False
         if not entry.get("enable", True):
+            # 用户都点选他下载了，意思很明确：直接启用，不让他
+            # 去改设置文件找一个界面上根本没有的开关
+            entry["enable"] = True
+            data["accounts_urls"] = [
+                entry if item is entry else item
+                for item in data.get("accounts_urls") or []
+            ]
+            self.app.settings.update(data)
+            self._sync_saved_accounts()
+            self._emit("saved_accounts", self.list_saved_accounts())
             name = str(entry.get("mark") or "").strip()
-            self.log(
-                f"「{name or url}」在设置里是停用状态，先启用了才能下载。"
-            )
-            return
+            self.log(f"「{name or url}」原来是停用状态，已启用并开始下载。")
         sec_user_id = await self.engine.check_sec_user_id(url, False)
         if not sec_user_id:
-            self.log(f"{url} 提取账号 sec_user_id 失败")
-            return
-        if not str(entry.get("mark") or "").strip():
-            nickname = await self._fetch_nickname(sec_user_id)
-            if nickname:
-                entry = dict(entry, mark=nickname)
-                try:
-                    await self._update_saved_mark(url, nickname)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    pass
+            self.log("没认出这个保存账号的主页链接，可能链接已经失效。")
+            return False
         await self.engine.deal_account_detail(
             1,
             **{k: v for k, v in entry.items() if k != "url"},
             sec_user_id=sec_user_id,
             tiktok=False,
         )
+        if not str(entry.get("mark") or "").strip():
+            try:
+                await self._fill_empty_marks({_account_key(url)})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return True
 
     # ---------- 保存账号（原版 accounts_urls，点选管理） ----------
 
@@ -438,32 +486,65 @@ class ClickCore:
             )
         return rows
 
-    async def job_save_account(self, text: str, mark: str = "") -> None:
-        url = extract_account_url(text)
-        if not url:
-            self.log("没认出链接。把主播主页链接粘贴进来，再点「保存账号」。")
-            return
+    def _sync_saved_accounts(self) -> None:
+        """保存列表改完马上同步到引擎，不用重读全部设置、
+        不用关掉网络连接重建引擎（以前存个账号就重建一遍，
+        又慢又怪）。"""
+        from types import SimpleNamespace
+
+        data = self.app.settings.read()
+        synced = [
+            SimpleNamespace(
+                mark=item.get("mark", ""),
+                url=str(item["url"]).strip(),
+                tab=item.get("tab", ""),
+                earliest=item.get("earliest", ""),
+                latest=item.get("latest", ""),
+                enable=True,
+            )
+            for item in data.get("accounts_urls") or []
+            if isinstance(item, dict)
+            and str(item.get("url") or "").strip()
+            and item.get("enable", True)
+        ]
+        self.app.parameter.accounts_urls = synced
+        if self.engine is not None:
+            self.engine.accounts = synced
+
+    async def job_save_account(self, text: str, mark: str = "") -> bool:
+        if not extract_account_url(text):
+            message = "没认出链接。把主播主页链接粘贴进来，再点「保存账号」。"
+            self.log(message)
+            self.feedback("saved", message)
+            return False
+        # 跟下载时一样先认清是不是账号主页：作品/合集链接
+        # 不能存进账号列表，短链也统一成主页链接免得重复存
+        links = await self.engine.links.run(parse_links_text(text), "user")
+        if not links:
+            message = "没认出这是账号主页链接，没有保存。检查一下链接再试。"
+            self.log(message)
+            self.feedback("saved", message)
+            return False
+        sec_user_id = str(links[0]).strip()
+        url = f"https://www.douyin.com/user/{sec_user_id}"
         if not (mark or "").strip():
-            mark = await self._nickname_if_needed(url)
+            mark = await self._nickname_if_needed(url, sec_user_id=sec_user_id)
         await self._store_saved_account(url, mark=mark)
+        return True
 
-    async def _auto_save_account(self, text: str, links: list) -> None:
-        """粘贴主页链接下载时自动保存这个主播。
+    async def _auto_save_account(self, links: list) -> None:
+        """粘贴主页链接下载时自动保存这些主播。
 
-        存粘贴里认出的链接；整段分享文字/短链认不出主页
-        链接时，用已提取的账号 ID 拼主页链接存，这样同一个
-        主播不管用哪种链接下，都能去重成一份。
+        统一存主页链接，同一个主播不管用短链还是主页链接
+        下，都去重成一份。备注昵称下载完再补，不拖慢开始。
         """
-        url = extract_account_url(text)
-        if "/user/" not in url:
-            sec_user_id = str(links[0]).strip() if links else ""
-            if not sec_user_id:
-                return
-            url = f"https://www.douyin.com/user/{sec_user_id}"
-        mark = await self._nickname_if_needed(
-            url, sec_user_id=str(links[0]).strip() if links else ""
-        )
-        await self._store_saved_account(url, mark=mark, auto=True)
+        for sec_user_id in links:
+            sec_user_id = str(sec_user_id).strip()
+            if sec_user_id:
+                await self._store_saved_account(
+                    f"https://www.douyin.com/user/{sec_user_id}",
+                    auto=True,
+                )
 
     def _find_saved_account(self, url: str) -> dict | None:
         key = _account_key(url)
@@ -515,36 +596,48 @@ class ClickCore:
                 return ""
         return await self._fetch_nickname(sec_user_id)
 
-    async def _update_saved_mark(self, url: str, mark: str) -> bool:
-        """给已保存账号补备注名（只补空的），马上生效。"""
+    async def _fill_empty_marks(self, only_keys=None) -> None:
+        """给备注为空的已保存账号补主播昵称（下载完再补）。
+
+        几个账号一起补时只写一次设置、只同步一次，不再
+        一个账号重建一遍引擎。已有备注绝不覆盖，拿不到
+        昵称就空着，不报错。
+        """
+        targets = [
+            row
+            for row in self.list_saved_accounts()
+            if row["enable"]
+            and not row["mark"]
+            and (only_keys is None or _account_key(row["url"]) in only_keys)
+        ]
+        if not targets:
+            return
+        nicknames = {}
+        for row in targets:
+            nickname = await self._nickname_if_needed(row["url"])
+            if nickname:
+                nicknames[_account_key(row["url"])] = nickname
+        if not nicknames:
+            return
         data = self.app.settings.read()
         accounts = data.get("accounts_urls") or []
-        changed = False
+        changed = []
         for item in accounts:
-            if (
-                isinstance(item, dict)
-                and _account_key(str(item.get("url") or ""))
-                == _account_key(url)
-                and not str(item.get("mark") or "").strip()
-            ):
-                item["mark"] = mark
-                changed = True
-                break
+            if not isinstance(item, dict):
+                continue
+            key = _account_key(str(item.get("url") or ""))
+            if key in nicknames and not str(item.get("mark") or "").strip():
+                item["mark"] = nicknames[key]
+                changed.append(nicknames[key])
         if not changed:
-            return False
+            return
         data["accounts_urls"] = accounts
         self.app.settings.update(data)
-        await self._refresh_engine()
+        self._sync_saved_accounts()
         self._emit("saved_accounts", self.list_saved_accounts())
-        return True
-
-    async def _fill_empty_marks(self) -> None:
-        """下载全部前，给备注为空的已保存账号补主播昵称。"""
-        for row in self.list_saved_accounts():
-            if row["enable"] and not row["mark"]:
-                nickname = await self._nickname_if_needed(row["url"])
-                if nickname:
-                    await self._update_saved_mark(row["url"], nickname)
+        self.log(
+            "备注名已自动填上：" + "、".join(f"「{n}」" for n in changed)
+        )
 
     async def _store_saved_account(
         self, url: str, mark: str = "", auto: bool = False
@@ -564,22 +657,26 @@ class ClickCore:
                     item["mark"] = mark.strip()
                     data["accounts_urls"] = accounts
                     self.app.settings.update(data)
-                    await self._refresh_engine()
+                    self._sync_saved_accounts()
                     self._emit("saved_accounts", self.list_saved_accounts())
-                    self.log(
+                    message = (
                         f"这个主播已经在保存列表里了，备注名已自动填上「{mark.strip()}」。"
                         if auto
                         else f"这个账号已经保存过了，备注名已自动填上「{mark.strip()}」。"
                     )
+                    self.log(message)
+                    self.feedback("saved", message)
                     return
                 if auto:
-                    self.log("这个主播已经在保存列表里了，不用重复保存。")
+                    message = "这个主播已经在保存列表里了，不用重复保存。"
                 else:
                     name = str(item.get("mark") or "").strip()
-                    self.log(
+                    message = (
                         f"这个账号已经保存过了{f'（备注：{name}）' if name else ''}，"
                         "不用重复保存。"
                     )
+                self.log(message)
+                self.feedback("saved", message)
                 return
         accounts.append(
             {
@@ -593,23 +690,23 @@ class ClickCore:
         )
         data["accounts_urls"] = accounts
         self.app.settings.update(data)
-        await self._refresh_engine()
+        self._sync_saved_accounts()
         self._emit("saved_accounts", self.list_saved_accounts())
+        name = (mark or "").strip()
         if auto:
-            name = (mark or "").strip()
-            self.log(
+            message = (
                 f"已自动保存主播{f'「{name}」' if name else ''}到保存账号列表，"
                 "以后能一键更新；不想要了去「保存账号」页点选删掉。"
             )
-            return
-        name = (mark or "").strip()
-        self.log(
-            f"已保存账号{f'「{name}」' if name else ''}，现在共保存了 "
-            f"{len(accounts)} 个。以后在「下载」页选「用已保存的账号」"
-            "点开始，就一键更新全部。"
-        )
+        else:
+            message = (
+                f"已保存账号{f'「{name}」' if name else ''}，"
+                f"现在共保存了 {len(accounts)} 个。"
+            )
+        self.log(message)
+        self.feedback("saved", message)
 
-    async def job_delete_saved_account(self, url: str) -> None:
+    async def job_delete_saved_account(self, url: str) -> bool:
         data = self.app.settings.read()
         accounts = data.get("accounts_urls") or []
         kept = []
@@ -624,94 +721,108 @@ class ClickCore:
                 continue
             kept.append(item)
         if removed is None:
-            self.log("这个账号已经不在保存列表里了。")
+            message = "这个账号已经不在保存列表里了。"
+            self.log(message)
+            self.feedback("saved", message)
             self._emit("saved_accounts", self.list_saved_accounts())
-            return
+            return False
         data["accounts_urls"] = kept
         self.app.settings.update(data)
-        await self._refresh_engine()
+        self._sync_saved_accounts()
         self._emit("saved_accounts", self.list_saved_accounts())
         name = str(removed.get("mark") or "").strip()
-        self.log(
+        message = (
             f"已删除保存的账号{f'「{name}」' if name else ''}，"
             "已经下载好的作品不会受影响。"
         )
+        self.log(message)
+        self.feedback("saved", message)
+        return True
 
-    async def job_account_txt(self, path: str) -> None:
+    async def job_account_txt(self, path: str) -> bool:
         text = self._read_txt(path)
         if text is None:
-            return
-        await self._from_txt(
+            return False
+        return await self._from_txt(
             text,
             type_="user",
-            error="从文本文档提取账号 sec_user_id 失败",
+            error="文本文档里没认出账号主页链接，检查一下文件内容。",
             callback=self.engine._TikTok__account_detail_handle,
         )
 
     # ---------- 合集作品 ----------
 
-    async def job_mix_link(self, text: str) -> None:
+    async def job_mix_link(self, text: str) -> bool:
         url = parse_links_text(text)
         if not url:
             self.log("先把合集或作品链接粘贴进来，再点开始。")
-            return
+            return False
         mix_id, ids = await self.engine.links.run(url, type_="mix")
         if not ids:
-            self.log(f"{url} 获取作品 ID 或合集 ID 失败")
-            return
+            self.log("没认出这是合集或作品链接，检查一下链接再试。")
+            return False
         await self.engine._TikTok__mix_handle(mix_id, ids)
+        return True
 
-    async def job_mix_saved(self) -> None:
-        # 原版「使用 mix_urls 参数的合集链接」
+    async def job_mix_saved(self) -> bool:
+        if not getattr(self.app.parameter, "mix_urls", None):
+            self.log(
+                "还没有保存合集。这个入口用的是以前在设置里存好的合集，"
+                "没存过就用「粘贴合集或作品链接」或「从我收藏的合集里选」。"
+            )
+            return False
         await self.engine.mix_batch()
+        return True
 
-    async def job_mix_txt(self, path: str) -> None:
+    async def job_mix_txt(self, path: str) -> bool:
         text = self._read_txt(path)
         if text is None:
-            return
-        await self._from_txt(
+            return False
+        return await self._from_txt(
             text,
             type_="mix",
-            error="从文本文档提取作品 ID 或合集 ID 失败",
+            error="文本文档里没认出合集或作品链接，检查一下文件内容。",
             callback=self.engine._TikTok__mix_handle,
         )
 
-    async def job_mix_collection(self) -> None:
+    async def job_mix_collection(self) -> bool:
         # 原版「获取当前账号收藏合集列表」，选序号改成点选
         if not self.app.parameter.cookie_state:
-            self.log("抖音 Cookie 未登录，无法使用该功能，请先在「设置」页保存 Cookie。")
-            return
+            self.log("Cookie 还没保存或已失效，先去「设置」页保存 Cookie。")
+            return False
         data = await CollectsMix(self.app.parameter).run()
         if not any(data):
             self.log("没有获取到收藏合集列表。")
-            return
+            return False
         data = self.engine.extractor.extract_mix_collect_info(data)
         picked = self.ask(
             "pick_mix", [str(i.get("title") or i.get("id") or "") for i in data]
         )
         if not picked:
             self.log("没有选择合集，已取消。")
-            return
+            return False
         ids = [data[i]["id"] for i in picked if 0 <= i < len(data)]
-        if ids:
-            await self.engine._TikTok__mix_handle(True, ids)
+        if not ids:
+            return False
+        await self.engine._TikTok__mix_handle(True, ids)
+        return True
 
     # ---------- 直播拉流地址 ----------
 
-    async def job_live_link(self, text: str) -> None:
+    async def job_live_link(self, text: str) -> bool:
         url = parse_links_text(text)
         if not url:
             self.log("先把直播链接粘贴进来，再点开始。")
-            return
+            return False
         ids = await self.engine.links.run(url, type_="live")
         if not ids:
-            self.log(f"{url} 提取直播 ID 失败")
-            return
+            self.log("没认出这是直播链接，检查一下链接再试。")
+            return False
         live_data = [await self.engine.get_live_data(i) for i in ids]
         live_data = await self.engine.extractor.run(live_data, None, "live")
         if not [i for i in live_data if i]:
-            self.log("获取直播数据失败")
-            return
+            self.log("没拿到直播信息，可能直播已经结束或链接不对。")
+            return False
         tasks = []
         for item in live_data:
             if not item:
@@ -737,13 +848,17 @@ class ClickCore:
                 )
                 if picked:
                     tasks.append((item, *picked))
-        await self.engine.downloader.run(tasks, type_="live")
+        if tasks:
+            await self.engine.downloader.run(tasks, type_="live")
+        else:
+            self.log("直播地址已经显示在上面了，没有下载直播。")
+        return True
 
     def _choice_live_quality(self, flv_items: dict, m3u8_items: dict):
         # 与原版 _choice_live_quality 相同逻辑，输序号改成点选；
         # 设置里写了 live_qualities 时仍按原版直接用那个清晰度
         if not self.engine.ffmpeg:
-            self.log("程序未检测到有效的 ffmpeg，不支持直播下载功能！")
+            self.log("这台电脑缺少下载直播需要的工具，只能看地址，不能下载直播。")
             return None
         preset = self.app.parameter.live_qualities
         if preset:
@@ -752,16 +867,16 @@ class ClickCore:
             try:
                 i = int(preset) - 1
             except ValueError:
-                self.log("未输入有效的清晰度或者序号，跳过下载！")
+                self.log("设置里的直播清晰度不对，跳过下载，只显示地址。")
                 return None
             if not 0 <= i < len(flv_items):
-                self.log("未输入有效的清晰度或者序号，跳过下载！")
+                self.log("设置里的直播清晰度不对，跳过下载，只显示地址。")
                 return None
             return list(flv_items.values())[i], list(m3u8_items.values())[i]
         keys = list(flv_items.keys())
         picked = self.ask("pick_live_quality", keys)
         if picked is None or not 0 <= picked < len(keys):
-            self.log("未选择清晰度，跳过下载！")
+            self.log("没有选择清晰度，跳过下载，只显示地址。")
             return None
         key = keys[picked]
         return flv_items[key], m3u8_items.get(key)
@@ -782,35 +897,45 @@ class ClickCore:
             self.log(f"{path} 文件读取异常: {error}")
             return None
 
-    async def _from_txt(self, text, type_, error, callback) -> None:
+    async def _from_txt(self, text, type_, error, callback) -> bool:
         links = await self.engine.links.run(text, type_)
         if not links or not isinstance(links[0], bool | None):
             links = [links]
         if not links[-1]:
             self.log(error)
-            return
+            return False
         await callback(*links, tiktok=False)
+        return True
 
     # ---------- 设置 ----------
 
-    async def job_save_cookie(self, text: str) -> None:
+    async def job_save_cookie(self, text: str) -> bool:
         cookie = (text or "").strip()
         if not cookie:
-            self.log("Cookie 内容是空的，先粘贴进来再保存。")
-            return
+            message = "Cookie 内容是空的，先粘贴进来再保存。"
+            self.log(message)
+            self.feedback("settings", message)
+            return False
         if self.app.cookie.run(cookie, tiktok=False):
             await self._refresh_engine()
-            self.log("Cookie 已保存，马上生效。")
-        else:
-            self.log("这段内容不像有效的 Cookie，请重新复制。")
+            message = "Cookie 已保存，马上生效。"
+            self.log(message)
+            self.feedback("settings", message)
+            return True
+        message = "这段内容不像有效的 Cookie，请重新复制。"
+        self.log(message)
+        self.feedback("settings", message)
+        return False
 
-    async def job_toggle(self, key: str) -> None:
+    async def job_toggle(self, key: str, name: str = "") -> bool:
         # 原版主菜单的开/关切换：改配置、重读设置、立即生效
         await self.app.change_config(key)
         self._build_engine()
-
-    async def job_check_update(self) -> None:
-        await self.app.check_update()
+        state = "开" if self.app.config.get(key) else "关"
+        message = f"{name or key}已改为：{state}"
+        self.log(message)
+        self.feedback("settings", message)
+        return True
 
     def get_rules(self) -> dict:
         parameter = self.app.parameter
@@ -819,21 +944,26 @@ class ClickCore:
             rules[key] = bool(getattr(parameter, key))
         return rules
 
-    async def job_save_rules(self, values: dict) -> None:
+    async def job_save_rules(self, values: dict) -> bool:
         try:
             threshold = int(values.get("album_threshold", 2))
             if not 1 <= threshold <= 999:
                 raise ValueError
         except (TypeError, ValueError):
-            self.log("图片张数不正确，规则没有保存。")
-            return
+            message = "图片张数不正确，规则没有保存。"
+            self.log(message)
+            self.feedback("rules", message)
+            return False
         data = self.app.settings.read()
         data["album_threshold"] = threshold
         for key in RULE_BOOL_KEYS:
             data[key] = bool(values.get(key))
         self.app.settings.update(data)
         await self._refresh_engine()
-        self.log("下载规则已保存，马上生效。")
+        message = "下载规则已保存，马上生效。"
+        self.log(message)
+        self.feedback("rules", message)
+        return True
 
     # ---------- 下载记录 ----------
 
@@ -863,16 +993,22 @@ class ClickCore:
         )
         return rows
 
-    async def job_delete_author(self, uid: str, source: str, label: str) -> None:
+    async def job_delete_author(self, uid: str, source: str, label: str) -> int:
         deleted = await self.app.recorder.delete_by_author(uid, source)
-        self.log(
-            f"已删除作者 {label} 的 {deleted} 部作品下载记录！"
+        message = (
+            f"已删除作者 {label} 的 {deleted} 部作品下载记录，"
             "这类作品可以重新下载了。"
         )
+        self.log(message)
+        self.feedback("records", message)
+        return deleted
 
-    async def job_clear_records(self) -> None:
+    async def job_clear_records(self) -> bool:
         await self.app.recorder.delete_ids("ALL")
-        self.log("已清空全部下载记录！")
+        message = "已清空全部下载记录，下过的作品下次会重新下载。"
+        self.log(message)
+        self.feedback("records", message)
+        return True
 
 
 # ---------- 窗口层（tkinter 在此惰性导入，导入本模块不需要显示器） ----------
@@ -1063,6 +1199,8 @@ def run_click(core: ClickCore | None = None) -> None:
 
     notebook = ttk.Notebook(root)
     notebook.pack(fill="both", expand=True, padx=12, pady=8)
+    # 有任务在跑时变灰的按钮：免得点了只弹「已有任务」警告
+    busy_widgets = []
 
     # ---------- 页 1：下载 ----------
     page = ttk.Frame(notebook)
@@ -1221,9 +1359,8 @@ def run_click(core: ClickCore | None = None) -> None:
     notebook.add(page_saved, text="保存账号")
     ttk.Label(
         page_saved,
-        text="粘贴主页链接下载过的主播会自动存到这里，也可以手动保存。"
-        "点选一个主播可以只下载他，也可以点「下载全部主播」挨个更新全部，"
-        "下过的自动跳过；不想要的点选后删掉。",
+        text="下载过的主播会自动存到这里。点选一个只下载他，"
+        "或点「下载全部主播」挨个更新；不想要的点选后删掉。",
         style="Sub.TLabel",
         wraplength=700,
     ).pack(anchor="w", padx=12, pady=(12, 6))
@@ -1255,6 +1392,8 @@ def run_click(core: ClickCore | None = None) -> None:
     saved_mark_entry.pack(side="left")
     add_context_menu(saved_mark_entry, paste=lambda: paste_into(saved_mark_entry))
 
+    pending_save = {"value": False}
+
     def save_account() -> None:
         text = saved_link_var.get()
         mark = saved_mark_var.get()
@@ -1264,24 +1403,35 @@ def run_click(core: ClickCore | None = None) -> None:
         if not ok:
             messagebox.showwarning("暂时不能保存", error, parent=root)
             return
-        saved_link_var.set("")
-        saved_mark_var.set("")
-        notebook.select(page)
+        # 留在保存页看结果；存成功了才清空输入，失败时链接
+        # 还在，不用重新粘贴
+        pending_save["value"] = True
+        saved_feedback.set("正在保存…")
 
-    ttk.Button(
+    btn_save_account = ttk.Button(
         saved_mark_row, text="保存账号", style="Blue.TButton", command=save_account
-    ).pack(side="left", padx=(10, 0))
+    )
+    btn_save_account.pack(side="left", padx=(10, 0))
+    busy_widgets.append(btn_save_account)
 
+    saved_tree_frame = ttk.Frame(page_saved)
+    saved_tree_frame.pack(fill="both", expand=True, padx=12, pady=(10, 0))
     saved_tree = ttk.Treeview(
-        page_saved, columns=("mark", "url", "state"), show="headings", height=7
+        saved_tree_frame, columns=("mark", "url", "state"),
+        show="headings", height=7,
     )
     saved_tree.heading("mark", text="备注名")
     saved_tree.heading("url", text="主页链接")
     saved_tree.heading("state", text="状态")
-    saved_tree.column("mark", width=150)
-    saved_tree.column("url", width=430)
-    saved_tree.column("state", width=90, anchor="center")
-    saved_tree.pack(fill="both", expand=True, padx=12, pady=(10, 0))
+    saved_tree.column("mark", width=190)
+    saved_tree.column("url", width=390)
+    saved_tree.column("state", width=80, anchor="center")
+    saved_scroll = ttk.Scrollbar(
+        saved_tree_frame, orient="vertical", command=saved_tree.yview
+    )
+    saved_tree.configure(yscrollcommand=saved_scroll.set)
+    saved_tree.pack(side="left", fill="both", expand=True)
+    saved_scroll.pack(side="right", fill="y")
     saved_rows: list[dict] = []
     saved_feedback = tk.StringVar(value="还没有保存账号")
     saved_bottom = ttk.Frame(page_saved)
@@ -1291,6 +1441,13 @@ def run_click(core: ClickCore | None = None) -> None:
     )
 
     def fill_saved_accounts(rows) -> None:
+        selected_url = ""
+        selection = saved_tree.selection()
+        if selection and saved_rows:
+            try:
+                selected_url = saved_rows[int(selection[0])]["url"]
+            except (IndexError, ValueError):
+                selected_url = ""
         saved_rows.clear()
         saved_rows.extend(rows)
         saved_tree.delete(*saved_tree.get_children())
@@ -1303,9 +1460,15 @@ def run_click(core: ClickCore | None = None) -> None:
                     "会下载" if row["enable"] else "已停用",
                 ),
             )
-        saved_feedback.set(
-            f"共保存了 {len(rows)} 个账号" if rows else "还没有保存账号"
-        )
+        for index, row in enumerate(rows):
+            if row["url"] == selected_url:
+                saved_tree.selection_set(str(index))
+                saved_tree.see(str(index))
+                break
+        if not pending_save["value"]:
+            saved_feedback.set(
+                f"共保存了 {len(rows)} 个账号" if rows else "还没有保存账号"
+            )
 
     def refresh_saved_accounts() -> None:
         if not core.ready:
@@ -1336,7 +1499,7 @@ def run_click(core: ClickCore | None = None) -> None:
         if not ok:
             messagebox.showwarning("暂时不能删除", error, parent=root)
             return
-        notebook.select(page)
+        saved_feedback.set("正在删除…")
 
     def download_saved_one() -> None:
         if not saved_rows:
@@ -1365,16 +1528,20 @@ def run_click(core: ClickCore | None = None) -> None:
             return
         notebook.select(page)
 
-    ttk.Button(
+    btn_delete_saved = ttk.Button(
         saved_bottom, text="删除选中的账号", command=delete_saved_account
-    ).pack(side="right")
-    ttk.Button(
+    )
+    btn_delete_saved.pack(side="right")
+    btn_download_all = ttk.Button(
         saved_bottom, text="下载全部主播", command=download_saved_all
-    ).pack(side="right", padx=(0, 6))
-    ttk.Button(
+    )
+    btn_download_all.pack(side="right", padx=(0, 6))
+    btn_download_one = ttk.Button(
         saved_bottom, text="下载这个主播", style="Blue.TButton",
         command=download_saved_one,
-    ).pack(side="right", padx=(0, 6))
+    )
+    btn_download_one.pack(side="right", padx=(0, 6))
+    busy_widgets.extend([btn_delete_saved, btn_download_all, btn_download_one])
 
     # ---------- 页 3：设置 ----------
     page_set = ttk.Frame(notebook)
@@ -1389,11 +1556,13 @@ def run_click(core: ClickCore | None = None) -> None:
     )
     ttk.Label(
         page_set,
-        text="要换新的 Cookie 时，从浏览器复制后点「从剪贴板粘贴」，再点「保存 Cookie」。",
+        text="下面这个框平时不用管。只有要换新的 Cookie 时，才从浏览器复制后"
+        "点「从剪贴板粘贴」，再点「保存 Cookie」。",
         style="Sub.TLabel",
+        wraplength=700,
     ).pack(anchor="w", padx=12)
     cookie_text = tk.Text(
-        page_set, height=4, wrap="word", font=("Consolas", 9),
+        page_set, height=3, wrap="word", font=("Consolas", 9),
         background="#FFFFFF", foreground=_FG, relief="solid", borderwidth=1,
     )
     cookie_text.pack(fill="x", padx=12, pady=6)
@@ -1417,12 +1586,16 @@ def run_click(core: ClickCore | None = None) -> None:
             messagebox.showwarning("暂时不能保存", error, parent=root)
 
     ttk.Button(cookie_row, text="从剪贴板粘贴", command=paste_cookie).pack(side="left")
-    ttk.Button(cookie_row, text="保存 Cookie", command=save_cookie).pack(
-        side="left", padx=8
-    )
+    btn_save_cookie = ttk.Button(cookie_row, text="保存 Cookie", command=save_cookie)
+    btn_save_cookie.pack(side="left", padx=8)
+    busy_widgets.append(btn_save_cookie)
+    settings_feedback_var = tk.StringVar(value="")
+    ttk.Label(
+        page_set, textvariable=settings_feedback_var, style="Sub.TLabel"
+    ).pack(anchor="w", padx=12, pady=(4, 0))
 
     ttk.Label(page_set, text="开关", style="Title.TLabel").pack(
-        anchor="w", padx=12, pady=(16, 4)
+        anchor="w", padx=12, pady=(10, 4)
     )
     record_var = tk.BooleanVar(value=True)
     logger_var = tk.BooleanVar(value=False)
@@ -1434,20 +1607,23 @@ def run_click(core: ClickCore | None = None) -> None:
         var.set(not var.get())
 
         async def _job():
-            await core.job_toggle(key)
+            await core.job_toggle(key, name)
 
         ok, error = core.submit(f"切换{name}", _job)
         if not ok:
             messagebox.showwarning("暂时不能切换", error, parent=root)
 
-    ttk.Checkbutton(
+    chk_record = ttk.Checkbutton(
         page_set, textvariable=record_label, variable=record_var,
         command=lambda: toggle("Record", record_var, record_label, "作品下载记录"),
-    ).pack(anchor="w", padx=12, pady=2)
-    ttk.Checkbutton(
+    )
+    chk_record.pack(anchor="w", padx=12, pady=2)
+    chk_logger = ttk.Checkbutton(
         page_set, textvariable=logger_label, variable=logger_var,
         command=lambda: toggle("Logger", logger_var, logger_label, "运行日志"),
-    ).pack(anchor="w", padx=12, pady=2)
+    )
+    chk_logger.pack(anchor="w", padx=12, pady=2)
+    busy_widgets.extend([chk_record, chk_logger])
     ttk.Label(
         page_set,
         text="作品下载记录开着时，下过的作品下次自动跳过；运行日志开着时，日志会存成文件。",
@@ -1455,15 +1631,8 @@ def run_click(core: ClickCore | None = None) -> None:
     ).pack(anchor="w", padx=12, pady=(2, 0))
 
     other_row = ttk.Frame(page_set)
-    other_row.pack(fill="x", padx=12, pady=16)
+    other_row.pack(fill="x", padx=12, pady=(10, 4))
 
-    def check_update() -> None:
-        notebook.select(page)
-        ok, error = core.submit("检查更新", core.job_check_update)
-        if not ok:
-            messagebox.showwarning("暂时不能检查", error, parent=root)
-
-    ttk.Button(other_row, text="检查更新", command=check_update).pack(side="left")
     download_dir = {"path": ""}
 
     def open_download_dir() -> None:
@@ -1475,6 +1644,9 @@ def run_click(core: ClickCore | None = None) -> None:
         import sys
 
         try:
+            from pathlib import Path as _Path
+
+            _Path(path).mkdir(parents=True, exist_ok=True)
             if sys.platform.startswith("win"):
                 os.startfile(path)  # noqa: S606 - 打开用户自己的下载目录
             elif sys.platform == "darwin":
@@ -1485,7 +1657,7 @@ def run_click(core: ClickCore | None = None) -> None:
             messagebox.showwarning("打不开", str(error), parent=root)
 
     ttk.Button(other_row, text="打开下载文件夹", command=open_download_dir).pack(
-        side="left", padx=8
+        side="left"
     )
     dir_var = tk.StringVar(value="")
     ttk.Label(page_set, textvariable=dir_var, style="Sub.TLabel").pack(
@@ -1502,8 +1674,11 @@ def run_click(core: ClickCore | None = None) -> None:
     search_entry = ttk.Entry(search_row, textvariable=search_var, width=24)
     search_entry.pack(side="left", padx=6)
     add_context_menu(search_entry, paste=lambda: paste_into(search_entry))
+    tree_frame = ttk.Frame(page_rec)
+    tree_frame.pack(fill="both", expand=True, padx=12)
     tree = ttk.Treeview(
-        page_rec, columns=("name", "source", "count"), show="headings", height=10
+        tree_frame, columns=("name", "source", "count"),
+        show="headings", height=10,
     )
     tree.heading("name", text="作者")
     tree.heading("source", text="下载来源")
@@ -1511,7 +1686,10 @@ def run_click(core: ClickCore | None = None) -> None:
     tree.column("name", width=330)
     tree.column("source", width=130, anchor="center")
     tree.column("count", width=80, anchor="center")
-    tree.pack(fill="both", expand=True, padx=12)
+    tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=tree_scroll.set)
+    tree.pack(side="left", fill="both", expand=True)
+    tree_scroll.pack(side="right", fill="y")
     author_rows: list[dict] = []
     rec_feedback = tk.StringVar(value="")
     rec_row = ttk.Frame(page_rec)
@@ -1519,6 +1697,14 @@ def run_click(core: ClickCore | None = None) -> None:
     ttk.Label(rec_row, textvariable=rec_feedback, style="Sub.TLabel").pack(side="left")
 
     def fill_authors(rows) -> None:
+        selected = None
+        selection = tree.selection()
+        if selection and author_rows:
+            try:
+                old = author_rows[int(selection[0])]
+                selected = (old["uid"], old["source"])
+            except (IndexError, ValueError):
+                selected = None
         author_rows.clear()
         author_rows.extend(rows)
         tree.delete(*tree.get_children())
@@ -1527,12 +1713,21 @@ def run_click(core: ClickCore | None = None) -> None:
                 "", "end", iid=str(index),
                 values=(row["name"] or row["uid"], row["source_label"], row["count"]),
             )
+        for index, row in enumerate(rows):
+            if selected and (row["uid"], row["source"]) == selected:
+                tree.selection_set(str(index))
+                tree.see(str(index))
+                break
         rec_feedback.set(
             f"共 {len(rows)} 条" if rows else "还没有带作者信息的下载记录"
         )
 
     def refresh_authors() -> None:
-        if not core.ready or core.running:
+        if not core.ready:
+            rec_feedback.set("程序还在准备，稍等一下")
+            return
+        if core.running:
+            rec_feedback.set("有任务正在进行，等它完成再刷新")
             return
         keyword = search_var.get().strip()
 
@@ -1544,11 +1739,14 @@ def run_click(core: ClickCore | None = None) -> None:
         if not ok:
             rec_feedback.set("有任务正在进行，等它完成再刷新")
 
-    ttk.Button(search_row, text="查找", command=refresh_authors).pack(side="left")
-    ttk.Button(
+    btn_search = ttk.Button(search_row, text="查找", command=refresh_authors)
+    btn_search.pack(side="left")
+    btn_show_all = ttk.Button(
         search_row, text="显示全部",
         command=lambda: (search_var.set(""), refresh_authors()),
-    ).pack(side="left", padx=6)
+    )
+    btn_show_all.pack(side="left", padx=6)
+    busy_widgets.extend([btn_search, btn_show_all])
 
     def delete_selected() -> None:
         selection = tree.selection()
@@ -1571,7 +1769,9 @@ def run_click(core: ClickCore | None = None) -> None:
             rows = await core.list_authors(search_var.get().strip())
             core.events.put(("authors", rows))
 
-        core.submit("删除下载记录", _delete)
+        ok, error = core.submit("删除下载记录", _delete)
+        if not ok:
+            messagebox.showwarning("暂时不能删除", error, parent=root)
 
     def clear_all() -> None:
         if not messagebox.askyesno(
@@ -1586,14 +1786,19 @@ def run_click(core: ClickCore | None = None) -> None:
             rows = await core.list_authors(search_var.get().strip())
             core.events.put(("authors", rows))
 
-        core.submit("清空下载记录", _clear)
+        ok, error = core.submit("清空下载记录", _clear)
+        if not ok:
+            messagebox.showwarning("暂时不能清空", error, parent=root)
 
-    ttk.Button(rec_row, text="清空全部记录", command=clear_all).pack(
-        side="right", padx=(6, 0)
+    btn_clear_records = ttk.Button(
+        rec_row, text="清空全部记录", command=clear_all
     )
-    ttk.Button(rec_row, text="删除选中作者的记录", command=delete_selected).pack(
-        side="right"
+    btn_clear_records.pack(side="right", padx=(6, 0))
+    btn_delete_author = ttk.Button(
+        rec_row, text="删除选中作者的记录", command=delete_selected
     )
+    btn_delete_author.pack(side="right")
+    busy_widgets.extend([btn_clear_records, btn_delete_author])
     def on_tab_changed(_event) -> None:
         index = notebook.index(notebook.select())
         if index == 1:
@@ -1629,8 +1834,9 @@ def run_click(core: ClickCore | None = None) -> None:
             )
     rules_row = ttk.Frame(page_rules)
     rules_row.pack(fill="x", padx=12, pady=8)
+    rules_feedback_var = tk.StringVar(value="改完点「保存规则」，马上生效。")
     ttk.Label(
-        rules_row, text="改完点「保存规则」，马上生效。", style="Sub.TLabel"
+        rules_row, textvariable=rules_feedback_var, style="Sub.TLabel"
     ).pack(side="left")
 
     def save_rules() -> None:
@@ -1646,7 +1852,9 @@ def run_click(core: ClickCore | None = None) -> None:
         if not ok:
             messagebox.showwarning("暂时不能保存", error, parent=root)
 
-    ttk.Button(rules_row, text="保存规则", command=save_rules).pack(side="right")
+    btn_save_rules = ttk.Button(rules_row, text="保存规则", command=save_rules)
+    btn_save_rules.pack(side="right")
+    busy_widgets.append(btn_save_rules)
 
     def fill_rules() -> None:
         if not core.ready:
@@ -1726,7 +1934,15 @@ def run_click(core: ClickCore | None = None) -> None:
             )
             row = ttk.Frame(dialog)
             row.pack(fill="x", padx=12, pady=(0, 12))
-            if "跳过" in payload:
+            if "YES/NO" in payload:
+                ttk.Button(
+                    row, text="不恢复", command=lambda: finish("NO")
+                ).pack(side="left")
+                ttk.Button(
+                    row, text="恢复备份", style="Blue.TButton",
+                    command=lambda: finish("YES"),
+                ).pack(side="right")
+            elif "跳过" in payload:
                 ttk.Button(row, text="跳过", command=lambda: finish("x")).pack(
                     side="left"
                 )
@@ -1734,6 +1950,10 @@ def run_click(core: ClickCore | None = None) -> None:
                     row, text="重试", style="Blue.TButton",
                     command=lambda: finish(""),
                 ).pack(side="right")
+                ttk.Button(
+                    row, text="停止下载",
+                    command=lambda: (core.stop(), finish(None)),
+                ).pack(side="right", padx=(0, 6))
             else:
                 ttk.Button(
                     row, text="继续", style="Blue.TButton",
@@ -1761,7 +1981,9 @@ def run_click(core: ClickCore | None = None) -> None:
 
     def apply_status(status) -> None:
         status_var.set(
-            "Cookie：已设置" if status["cookie_state"] else "Cookie：未设置"
+            "Cookie：已保存"
+            if status.get("cookie_saved", status["cookie_state"])
+            else "Cookie：还没保存"
         )
         cookie_status_var.set(
             "当前状态：Cookie 已保存，不用重新填"
@@ -1795,11 +2017,37 @@ def run_click(core: ClickCore | None = None) -> None:
                     fill_authors(payload)
                 elif kind == "saved_accounts":
                     fill_saved_accounts(payload)
+                elif kind == "feedback":
+                    target, text = payload
+                    if target == "saved":
+                        saved_feedback.set(text)
+                        if pending_save["value"]:
+                            pending_save["value"] = False
+                            if text.startswith(("已保存", "这个账号已经保存")):
+                                saved_link_var.set("")
+                                saved_mark_var.set("")
+                    elif target == "settings":
+                        settings_feedback_var.set(text)
+                    elif target == "rules":
+                        rules_feedback_var.set(text)
+                    elif target == "records":
+                        # 列表刷新事件在后面，会把这句盖掉；
+                        # 延迟一小会儿再显示删除结果
+                        root.after(150, lambda t=text: rec_feedback.set(t))
                 elif kind == "job":
-                    running, title = payload
+                    running, title, success = payload
                     btn_start.configure(state="disabled" if running else "normal")
                     btn_stop.configure(state="normal" if running else "disabled")
-                    job_var.set(f"正在进行：{title}" if running else "已结束")
+                    for widget in busy_widgets:
+                        widget.configure(
+                            state="disabled" if running else "normal"
+                        )
+                    if running:
+                        job_var.set(f"正在进行：{title}")
+                    elif success:
+                        job_var.set("已结束")
+                    else:
+                        job_var.set("没有完成，看日志提示")
                 elif kind in ("pick_mix", "pick_live_quality", "ask_input"):
                     ask_payload, answer, done = payload
                     answer_dialog(kind, ask_payload, answer, done)

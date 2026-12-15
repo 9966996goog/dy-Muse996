@@ -25,7 +25,12 @@ from src.application.main_click import (
 class FakeLinks:
     async def run(self, url, type_="detail"):
         if type_ == "user":
-            return ["sec123"] if ("user" in url or "v.douyin.com" in url) else []
+            import re
+
+            match = re.search(r"/user/([A-Za-z0-9_-]+)", url)
+            if match:
+                return [match.group(1)]
+            return ["sec123"] if "v.douyin.com" in url else []
         if type_ == "mix":
             return (True, ["mix456"]) if "mix" in url else (None, [])
         if type_ == "live":
@@ -298,7 +303,7 @@ def test_account_and_mix_link_jobs(monkeypatch):
         engine = FakeEngine.instances[-1]
         # 任务结束后引擎会重建，调用记录在上一个引擎上
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
-        assert ("account_handle", ["sec123"], False) in all_calls
+        assert any(c[0] == "account_handle" for c in all_calls)
         submit_and_wait(core, "合集", lambda: core.job_mix_link("https://douyin.com/mix/y"))
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
         assert ("mix_handle", True, ["mix456"], False) in all_calls
@@ -679,7 +684,7 @@ def test_paste_account_download_auto_saves_account(monkeypatch):
         ]
         assert any("已自动保存" in line for line in logs + drain_logs(core))
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
-        assert ("account_handle", ["sec123"], False) in all_calls
+        assert any(c[0] == "account_handle" for c in all_calls)
 
         # 同一个主播再下一次（带参数）：不重复存，日志一句说明
         drain_logs(core)
@@ -804,6 +809,96 @@ def test_no_nickname_does_not_block_save_or_download(monkeypatch):
         assert len(saved) == 1
         assert saved[0]["mark"] == ""
         all_calls = [c for e in FakeEngine.instances for c in e.calls]
-        assert ("account_handle", ["sec123"], False) in all_calls
+        assert any(c[0] == "account_handle" for c in all_calls)
+    finally:
+        core.shutdown()
+
+
+def test_failed_job_does_not_claim_completed(monkeypatch):
+    core, _app = make_core(monkeypatch)
+    try:
+        _payload, seen = wait_event(core, "ready")
+        # 启动日志不再是原版英文横幅
+        logs = [payload for kind, payload in seen if kind == "log"]
+        assert not any("DouK-Downloader" in line for line in logs)
+        assert any("准备好了" in line for line in logs)
+        logs = submit_and_wait(
+            core, "批量下载账号作品",
+            lambda: core.job_account_link("https://example.com/nope"),
+        )
+        logs += drain_logs(core)
+        assert any("没有完成" in line for line in logs)
+        assert not any("已完成" in line for line in logs)
+        assert not any("sec_user_id" in line for line in logs)
+    finally:
+        core.shutdown()
+
+
+def test_manual_save_rejects_non_homepage_and_canonicalizes(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        # 作品链接不能存进账号列表
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account(
+                "https://www.douyin.com/video/1234567890123456789"
+            ),
+        )
+        assert core.list_saved_accounts() == []
+        # 短链保存统一成主页链接
+        submit_and_wait(
+            core, "保存账号",
+            lambda: core.job_save_account("https://v.douyin.com/iAbCdEf/"),
+        )
+        assert core.list_saved_accounts()[0]["url"] == (
+            "https://www.douyin.com/user/sec123"
+        )
+    finally:
+        core.shutdown()
+
+
+def test_disabled_saved_account_download_one_enables_it(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        app.settings.data["accounts_urls"] = [
+            {
+                "mark": "停用的",
+                "url": "https://www.douyin.com/user/MS4wOFF",
+                "tab": "",
+                "earliest": "",
+                "latest": "",
+                "enable": False,
+            }
+        ]
+        # 下载全部会跳过停用的并说明，不静默
+        logs = submit_and_wait(core, "下载全部主播", core.job_account_saved)
+        assert any("停用" in line for line in logs + drain_logs(core))
+        # 点选他单独下载：直接启用并下载，不让用户改设置文件
+        submit_and_wait(
+            core, "下载这个主播",
+            lambda: core.job_account_saved_one(
+                "https://www.douyin.com/user/MS4wOFF"
+            ),
+        )
+        assert app.settings.data["accounts_urls"][0]["enable"] is True
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert any(c[0] == "deal_one" for c in all_calls)
+    finally:
+        core.shutdown()
+
+
+def test_mix_saved_empty_gives_plain_hint(monkeypatch):
+    core, app = make_core(monkeypatch)
+    try:
+        wait_event(core, "ready")
+        app.parameter.mix_urls = []
+        logs = submit_and_wait(core, "批量下载合集作品", core.job_mix_saved)
+        logs += drain_logs(core)
+        assert any("还没有保存合集" in line for line in logs)
+        assert any("没有完成" in line for line in logs)
+        all_calls = [c for e in FakeEngine.instances for c in e.calls]
+        assert ("mix_saved",) not in all_calls
     finally:
         core.shutdown()
