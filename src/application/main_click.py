@@ -22,7 +22,6 @@ import threading
 from pathlib import Path
 from time import localtime, strftime
 
-from ..custom import DISCLAIMER_TEXT
 from ..interface import API, CollectsMix
 from ..translation import _
 from .main_terminal import TikTok
@@ -184,9 +183,7 @@ class ClickCore:
             self.app.project_info()
             self.app.check_config()
             await self.app.check_settings(False)
-            if not await self._disclaimer():
-                self._emit("quit", "没有同意免责声明，程序退出。")
-                return
+            await self._skip_disclaimer()
             self._build_engine()
             self.ready = True
             self._emit("ready", self.status())
@@ -201,15 +198,12 @@ class ClickCore:
                     pass
         API._web_progress_hook = None
 
-    async def _disclaimer(self) -> bool:
-        if self.app.config.get("Disclaimer"):
-            return True
-        agreed = self.ask("disclaimer", DISCLAIMER_TEXT)
-        if not agreed:
-            return False
-        await self.app.database.update_config_data("Disclaimer", 1)
-        self.app.config["Disclaimer"] = 1
-        return True
+    async def _skip_disclaimer(self) -> None:
+        # 点击版不弹免责声明：全新配置和老配置（Disclaimer=0）
+        # 都直接视为已同意并写回，打开直接进主界面
+        if not self.app.config.get("Disclaimer"):
+            await self.app.database.update_config_data("Disclaimer", 1)
+            self.app.config["Disclaimer"] = 1
 
     def shutdown(self) -> None:
         self._shutdown.set()
@@ -1188,24 +1182,7 @@ def run_click(core: ClickCore | None = None) -> None:
         dialog.transient(root)
         dialog.grab_set()
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
-        if kind == "disclaimer":
-            dialog.title("免责声明")
-            dialog.geometry("560x420")
-            text = tk.Text(dialog, wrap="word", font=_FONT_SMALL,
-                           background="#FFFFFF", foreground=_FG)
-            text.insert("1.0", payload)
-            text.configure(state="disabled")
-            text.pack(fill="both", expand=True, padx=12, pady=12)
-            row = ttk.Frame(dialog)
-            row.pack(fill="x", padx=12, pady=(0, 12))
-            ttk.Button(row, text="不同意，退出", command=lambda: finish(False)).pack(
-                side="left"
-            )
-            ttk.Button(
-                row, text="已仔细阅读，我同意", style="Blue.TButton",
-                command=lambda: finish(True),
-            ).pack(side="right")
-        elif kind == "pick_mix":
+        if kind == "pick_mix":
             dialog.title("选择要下载的收藏合集")
             dialog.geometry("440x380")
             ttk.Label(dialog, text="点选要下载的合集（可多选）：").pack(
@@ -1317,13 +1294,9 @@ def run_click(core: ClickCore | None = None) -> None:
                     btn_start.configure(state="disabled" if running else "normal")
                     btn_stop.configure(state="normal" if running else "disabled")
                     job_var.set(f"正在进行：{title}" if running else "已结束")
-                elif kind in ("disclaimer", "pick_mix", "pick_live_quality", "ask_input"):
+                elif kind in ("pick_mix", "pick_live_quality", "ask_input"):
                     ask_payload, answer, done = payload
                     answer_dialog(kind, ask_payload, answer, done)
-                elif kind == "quit":
-                    messagebox.showinfo("程序退出", payload, parent=root)
-                    on_close()
-                    return
                 elif kind == "fatal":
                     append_log(f"程序出错：{payload}")
                     status_var.set("出错了，看日志")

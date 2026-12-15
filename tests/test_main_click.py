@@ -137,7 +137,9 @@ class FakeApp:
         self.console = None
         self.settings = FakeSettings()
         self.cookie = FakeCookie()
-        self.config = {"Disclaimer": disclaimer, "Record": 1, "Logger": 0}
+        self.config = {"Record": 1, "Logger": 0}
+        if disclaimer is not None:
+            self.config["Disclaimer"] = disclaimer
         self.database = FakeDatabase()
         self.recorder = FakeRecorder()
         self.parameter = SimpleNamespace(
@@ -345,14 +347,25 @@ def test_cookie_toggle_rules_and_records(monkeypatch):
         core.shutdown()
 
 
-def test_disclaimer_asked_once_and_saved(monkeypatch):
+def test_fresh_volume_starts_without_disclaimer(monkeypatch):
+    # 全新 Volume：配置里还没有 Disclaimer，直接进主界面不弹窗
+    core, app = make_core(monkeypatch, disclaimer=None)
+    try:
+        _payload, seen = wait_event(core, "ready")
+        assert all(kind != "disclaimer" for kind, _ in seen)
+        assert app.config["Disclaimer"] == 1
+        assert app.database.updated == [("Disclaimer", 1)]
+    finally:
+        core.shutdown()
+
+
+def test_old_config_disclaimer_zero_starts_without_disclaimer(monkeypatch):
+    # 老用户 Volume 里 Disclaimer=0：同样不弹窗，直接能进
     core, app = make_core(monkeypatch, disclaimer=0)
     try:
-        payload, _ = wait_event(core, "disclaimer")
-        _text, answer, done = payload
-        answer["value"] = True
-        done.set()
-        wait_event(core, "ready")
+        _payload, seen = wait_event(core, "ready")
+        assert all(kind != "disclaimer" for kind, _ in seen)
+        assert app.config["Disclaimer"] == 1
         assert app.database.updated == [("Disclaimer", 1)]
     finally:
         core.shutdown()
