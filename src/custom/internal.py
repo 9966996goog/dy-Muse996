@@ -1,6 +1,6 @@
 from ..app_paths import app_home
 
-# 跟主聊天版共用桌面「抖音下载器」文件夹：Volume（设置含
+# 点击版自己一个桌面「抖音下载器点击版」文件夹：Volume（设置含
 # Cookie、下载记录、默认下载）都在里面，exe 放哪都用这一套
 ROOT = app_home()
 VOLUME = ROOT.joinpath("Volume")

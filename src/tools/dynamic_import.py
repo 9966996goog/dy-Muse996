@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 def get_base_dir() -> Path:
     """
-    获取基础目录：跟主聊天版共用的桌面「抖音下载器」文件夹
+    获取基础目录：点击版自己的桌面「抖音下载器点击版」文件夹
     """
     from src.app_paths import app_home
 

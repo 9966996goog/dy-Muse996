@@ -58,11 +58,15 @@ jobs:
       - name: 冒烟测试双击能打开
         shell: pwsh
         run: |
-          $desktopHome = Join-Path ([Environment]::GetFolderPath("Desktop")) "抖音下载器"
-          if (Test-Path $desktopHome) { Remove-Item $desktopHome -Recurse -Force }
-          # 预置点击版旧版在 exe 旁边生成的 Volume，带 Cookie
-          New-Item -ItemType Directory -Force "dist/Volume" | Out-Null
-          '{"cookie": "smoke_cookie=1", "root": ""}' | Set-Content "dist/Volume/settings.json" -Encoding UTF8
+          $desktop = [Environment]::GetFolderPath("Desktop")
+          $clickHome = Join-Path $desktop "抖音下载器点击版"
+          $mainHome = Join-Path $desktop "抖音下载器"
+          if (Test-Path $clickHome) { Remove-Item $clickHome -Recurse -Force }
+          if (Test-Path $mainHome) { Remove-Item $mainHome -Recurse -Force }
+          # 预置主聊天版文件夹：有 Cookie、下载目录设置和下载记录
+          New-Item -ItemType Directory -Force (Join-Path $mainHome "Volume") | Out-Null
+          '{"cookie": "smoke_cookie=1", "root": "C:/should-not-copy"}' | Set-Content (Join-Path $mainHome "Volume/settings.json") -Encoding UTF8
+          "main-db" | Set-Content (Join-Path $mainHome "Volume/DouK-Downloader.db") -Encoding UTF8
           $proc = Start-Process -FilePath "dist/抖音下载器-v1003点击版.exe" -PassThru
           Start-Sleep -Seconds 12
           if ($proc.HasExited) {
@@ -71,10 +75,13 @@ jobs:
             throw "exe 启动后自己退出了，退出码 $($proc.ExitCode)"
           }
           if (Test-Path "dist/Volume") { throw "exe 旁边不该再有 Volume" }
-          $volume = Join-Path $desktopHome "Volume"
-          if (-not (Test-Path $volume)) { throw "桌面「抖音下载器」里没有 Volume" }
+          $volume = Join-Path $clickHome "Volume"
+          if (-not (Test-Path $volume)) { throw "桌面「抖音下载器点击版」里没有 Volume" }
           $settings = Get-Content (Join-Path $volume "settings.json") -Raw
-          if ($settings -notmatch "smoke_cookie=1") { throw "旧 Volume 的 Cookie 没迁到桌面文件夹" }
+          if ($settings -notmatch "smoke_cookie=1") { throw "首次创建没从主聊天版抄到 Cookie" }
+          if ($settings -match "should-not-copy") { throw "不该抄主聊天版的下载目录设置" }
+          $mainDb = Get-Content (Join-Path $mainHome "Volume/DouK-Downloader.db") -Raw
+          if ($mainDb -notmatch "main-db") { throw "主聊天版的下载记录被动过了" }
           Add-Type @"
           using System;
           using System.Collections.Generic;
@@ -107,7 +114,7 @@ jobs:
           Write-Host "窗口标题: $($titles -join ' | ')"
           if ($titles | Where-Object { $_ -match "免责" }) { throw "启动时弹了免责声明" }
           if (-not ($titles | Where-Object { $_ -match "抖音下载器 v5.8.1003 点击版" })) { throw "没看到主窗口" }
-          Write-Host "exe 正常打开，共用桌面「抖音下载器」文件夹，旧 Cookie 已迁移，没弹免责声明"
+          Write-Host "exe 正常打开，自己一个桌面「抖音下载器点击版」文件夹，首次只抄了 Cookie，没弹免责声明"
           Stop-Process -Id $proc.Id -Force
 
       - name: 上传 exe
